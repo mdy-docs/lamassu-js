@@ -4562,12 +4562,22 @@ static JsRunStatus advance_fiber(JsContext *ctx, JsFiber *fb, JsValue *out) {
         st = JS_RUN_ERROR;
     } else {
         JsContext *outer = js_running_ctx;
+        /* The work counted so far is not this context's: the host's own (compiling, building
+         * its objects) when no run is going on, which nobody is charged for, or another
+         * context's, whose native called into this one and which gets its count back. Left in,
+         * it was charged to whichever fiber ran next, so that what a script cost depended on
+         * what the thread had done before it. */
+        uint64_t outer_debt = outer == ctx ? 0 : js_work_debt;
+        if (outer != ctx)
+            js_work_debt = 0;
         js_running_ctx = ctx;
         ctx->reentry_depth++;
         st = run_fiber(ctx, fb, out);
         ctx->reentry_depth--;
         js_work_settle(); /* this fiber's work, before its fuel goes back */
         js_running_ctx = outer;
+        if (outer != ctx) /* under a unit of this context's is dropped with it */
+            js_work_debt = outer ? outer_debt : 0;
         if (!outer) /* the run is over: whatever it left spent, the host's allocations are its own */
             ctx->work_spent = false;
     }

@@ -222,6 +222,16 @@ still be compensating for them:
   re-queued itself ran without end under any budget. And a function parked in
   one turn was stopped in the next by the first turn's remainder, or ran
   unbounded under a budget set after it parked.
+- A run is charged for its own work and no other. The count of what natives do
+  (`js_work`) is kept per thread and settled into the running fiber's fuel
+  every 64 KB of it; what was counted outside a run was meant to be dropped,
+  and was only when it reached 64 KB by itself. So whatever the host had
+  allocated since (compiling the script, building its own objects, the previous
+  run's last bytes) was charged to the next script to run, up to 8,191 units,
+  and a script's cost under a budget depended on what the thread had done
+  before it. Another context's count went the same way when its native called
+  into this one. The count now starts at nothing when a run starts, and a
+  context that calls into another gets its own back afterwards.
 
 ## Testing
 
