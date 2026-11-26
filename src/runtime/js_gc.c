@@ -482,6 +482,22 @@ void js_gc_collect(JsVm *vm) {
     /* host memory held by what survived paces the next cycle like engine memory does */
     size_t want = (vm->bytes_live + vm->external_bytes) * 2;
     vm->gc_threshold = want > vm->gc_threshold_init ? want : vm->gc_threshold_init;
+    /* the sweep's small blocks went back to the pool: its idle chunks go on to the host */
+    size_t spare = js_pool_trim(vm);
+    if (vm->heap_limit) {
+        /* Under a heap limit a block that grows is refused when there is no room, without a
+         * collection (see realloc_impl), so garbage must not be left to fill the room: the next
+         * cycle comes when half of what is free now has been used. Close to the limit that would
+         * be a collection every few cells, so the step has a floor, and past it the limit is
+         * met first, as it always was. */
+        size_t used = vm->bytes_held - spare;
+        size_t step = (vm->heap_limit > used ? vm->heap_limit - used : 0) / 2;
+        if (step < vm->heap_limit / 32)
+            step = vm->heap_limit / 32;
+        size_t now = vm->bytes_live + vm->external_bytes;
+        if (vm->gc_threshold - now > step)
+            vm->gc_threshold = now + step;
+    }
     vm->gc_running = false;
 }
 
@@ -506,19 +522,20 @@ JsGcCell *js_gc_new_cell_quiet(JsVm *vm, JsGcKind kind, size_t size) {
     return c ? adopt_cell(vm, c, kind, size) : NULL;
 }
 
+/*
+ * The safe point: the one place a collection starts from, when it is time for one and when the
+ * heap limit refuses the cell (js_realloc_raw enforces the limit, for cells and bulk buffers
+ * alike, and does not collect to make room: its callers are not all at a safe point, this one
+ * is).
+ */
 JsGcCell *js_gc_new_cell(JsVm *vm, JsGcKind kind, size_t size) {
     js_gc_maybe(vm);
-    /* The heap limit is now enforced uniformly in js_realloc_raw (which this
-     * allocation goes through), so it covers cell headers and bulk buffers
-     * alike — no bespoke pre-check needed here. */
-    JsGcCell *c = js_realloc_raw(vm, NULL, 0, size);
+    JsGcCell *c = js_gc_new_cell_quiet(vm, kind, size);
     if (!c) {
         js_gc_collect(vm);
-        c = js_realloc_raw(vm, NULL, 0, size);
-        if (!c)
-            return NULL;
+        c = js_gc_new_cell_quiet(vm, kind, size);
     }
-    return adopt_cell(vm, c, kind, size);
+    return c;
 }
 
 static JsGcCell *adopt_cell(JsVm *vm, JsGcCell *c, JsGcKind kind, size_t size) {

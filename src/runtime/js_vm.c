@@ -1,21 +1,10 @@
 #include "js_bytecode.h" /* js_builtins_init */
 #include "lamassu_internal.h"
+#include "js_pool.h"
 
 #define JS_GC_DEFAULT_THRESHOLD ((size_t)256 * 1024)
 
 #include <stdlib.h>
-
-/* 1 in a build with the address sanitizer (the test builds), see js_context_new */
-#if defined(__SANITIZE_ADDRESS__)
-#define JS_POISON_NEW_CONTEXT 1
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define JS_POISON_NEW_CONTEXT 1
-#endif
-#endif
-#ifndef JS_POISON_NEW_CONTEXT
-#define JS_POISON_NEW_CONTEXT 0
-#endif
 
 static void *js_default_realloc(void *ud, void *ptr, size_t old_size, size_t new_size) {
     (void)ud;
@@ -27,41 +16,57 @@ static void *js_default_realloc(void *ud, void *ptr, size_t old_size, size_t new
     return realloc(ptr, new_size);
 }
 
+/* The heap limit has no room for NEED more bytes from the host. */
+static bool over_limit(const JsVm *vm, size_t need) {
+    return need && (vm->bytes_held > vm->heap_limit || need > vm->heap_limit - vm->bytes_held);
+}
+
 static void *realloc_impl(JsVm *vm, void *ptr, size_t old_size, size_t new_size,
                           bool limited) {
     if (new_size == 0) {
         if (ptr) {
-            vm->realloc_fn(vm->alloc_ud, ptr, old_size, 0);
+            pool_realloc(vm, ptr, old_size, 0);
             vm->bytes_live -= old_size;
         }
         return NULL;
     }
+    /* A budget spent by a native's work (JsContext.work_spent): refused as the heap limit
+     * refuses, so the native stops here; the fiber throws the budget's error for it. */
+    if (limited && new_size > old_size && js_running_ctx && js_running_ctx->work_spent)
+        return NULL;
     /* Enforce the heap limit at the single byte-accounting choke point so that
      * bulk allocations (array/string buffers, hash tables) are capped too, not
-     * just cell headers. Only net growth can breach the limit; a shrink or a
-     * move to a smaller size never does.
+     * just cell headers. What it caps is bytes_held, what the host has handed
+     * out: a request is measured by what the host would have to add for it
+     * (pool_need), which is nothing for a small block the pool has room for,
+     * and a chunk for one it has not. That includes a large block shrinking to
+     * a small one, which moves into the pool: the one shrink that can be
+     * refused.
+     *
+     * In the way of a request, the limit first sends the pool's empty chunks
+     * back to the host, which is what makes room for a large block where the
+     * garbage was small ones. It does NOT collect. It used to, which made
+     * every block that grows a GC safe point that only happened at the limit:
+     * gc_stress collects where cells are made, so no test stood on those, and
+     * the callers hold what they hold (the string being interned while the
+     * atom table grows, the key going into a property map). A guest picks the
+     * moment by filling the heap, and the cell is freed under its user. The
+     * safe points are the ones the rooting contract names, where cells are
+     * made: js_gc_new_cell collects and tries again when it is refused, and
+     * the collector paces itself by the limit (js_gc_collect) so that garbage
+     * does not stand in a block's way for long.
      *
      * The check applies while the collector is running as well. It used to be
      * skipped there, which is how the accounted total could exceed the limit:
      * the mark stack grew during marking and so was never charged. Nothing
      * allocates during a collection any more (the mark stack is sized ahead of
-     * it, and sweep only frees), so the exemption bought nothing but a hole.
-     * Only the collect ATTEMPT is conditional — a collector cannot stop to
-     * collect, and js_gc_collect would refuse the reentry anyway. */
-    /* A budget spent by a native's work (JsContext.work_spent): refused as the heap limit
-     * refuses, so the native stops here; the fiber throws the budget's error for it. */
-    if (limited && new_size > old_size && js_running_ctx && js_running_ctx->work_spent)
-        return NULL;
-    if (limited && vm->heap_limit && new_size > old_size) {
-        size_t grow = new_size - old_size;
-        if (vm->bytes_live + grow > vm->heap_limit) {
-            if (!vm->gc_running)
-                js_gc_collect(vm);
-            if (vm->bytes_live + grow > vm->heap_limit)
-                return NULL;
-        }
+     * it, and sweep only frees), so the exemption bought nothing but a hole. */
+    if (limited && vm->heap_limit && over_limit(vm, pool_need(vm, ptr, old_size, new_size))) {
+        pool_release(vm);
+        if (over_limit(vm, pool_need(vm, ptr, old_size, new_size)))
+            return NULL;
     }
-    void *p = vm->realloc_fn(vm->alloc_ud, ptr, old_size, new_size);
+    void *p = pool_realloc(vm, ptr, old_size, new_size);
     if (p)
         vm->bytes_live = vm->bytes_live - old_size + new_size;
     if (p && limited && new_size > old_size) /* guest data: the allocation and what it holds (or,
@@ -102,11 +107,15 @@ JsVm *js_vm_new(const JsVmConfig *cfg) {
     vm->realloc_fn = fn;
     vm->alloc_ud = ud;
     vm->bytes_live = sizeof *vm;
+    vm->bytes_held = sizeof *vm;
     vm->gc_threshold_init =
         cfg && cfg->gc_threshold ? cfg->gc_threshold : JS_GC_DEFAULT_THRESHOLD;
     vm->gc_threshold = vm->gc_threshold_init;
     vm->gc_stress = cfg && cfg->gc_stress;
     vm->heap_limit = cfg ? cfg->heap_limit : 0;
+    /* under a limit the collector paces itself by the room left (js_gc_collect): from the start */
+    if (vm->heap_limit && vm->gc_threshold > vm->heap_limit / 2)
+        vm->gc_threshold = vm->heap_limit / 2;
     vm->rng_state = cfg && cfg->rng_seed ? cfg->rng_seed
                                          : UINT64_C(0x9E3779B97F4A7C15);
     /* Derive a fixed string-hash seed only when the embedder supplied a seed.
@@ -181,6 +190,9 @@ void js_vm_free(JsVm *vm) {
                         0);
     js_realloc_internal(vm, vm->roots, vm->roots_cap * sizeof *vm->roots, 0);
     js_realloc_internal(vm, vm->mark_stack, vm->mark_cap * sizeof *vm->mark_stack, 0);
+    /* The pool's chunks, now empty. One with a block still in use (a leak) stays with the host,
+     * where whoever counts the host's blocks finds it. */
+    pool_release(vm);
     JsReallocFn fn = vm->realloc_fn;
     void *ud = vm->alloc_ud;
     fn(ud, vm, sizeof *vm, 0);
@@ -192,6 +204,10 @@ JsVm *js_context_vm(JsContext *ctx) {
 
 size_t js_vm_allocated_bytes(const JsVm *vm) {
     return vm->bytes_live;
+}
+
+size_t js_vm_held_bytes(const JsVm *vm) {
+    return vm->bytes_held;
 }
 
 bool js_vm_out_of_memory(const JsVm *vm) {
@@ -245,7 +261,7 @@ JsContext *js_context_new(JsVm *vm) {
     JsContext *ctx = js_realloc_raw(vm, NULL, 0, sizeof *ctx);
     if (!ctx)
         return NULL;
-#if JS_POISON_NEW_CONTEXT
+#if JS_ASAN
     /* Each field is set by its own line below, and the allocator hands back what it likes: zeroes
      * on one platform, the last occupant's bytes on another. Under the address sanitizer the
      * block starts as all ones, so a field without its line fails the tests everywhere, not on

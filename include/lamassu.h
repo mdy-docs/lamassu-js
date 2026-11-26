@@ -110,7 +110,7 @@ typedef struct JsVmConfig {
     JsReallocFn realloc_fn; /* NULL: use libc realloc */
     void *alloc_ud;
     size_t gc_threshold;    /* live bytes before first auto-collect; 0 = default */
-    size_t heap_limit;      /* hard cap on live bytes; 0 = unlimited */
+    size_t heap_limit;      /* hard cap on the bytes held from realloc_fn; 0 = unlimited */
     uint64_t rng_seed;      /* Math.random seed; 0 = fixed default (deterministic) */
     bool gc_stress;         /* collect at every safe point (for tests) */
 } JsVmConfig;
@@ -125,7 +125,15 @@ typedef bool (*JsNativeFn)(JsContext *ctx, JsValue this_val, const JsValue *args
 
 JsVm *js_vm_new(const JsVmConfig *cfg); /* cfg may be NULL */
 void  js_vm_free(JsVm *vm);
+/*
+ * Two measures of the VM's memory. Allocated: the bytes its live blocks asked for, which is what
+ * paces the collector. Held: the bytes realloc_fn has handed out and not had back, which is what
+ * heap_limit caps. Held is the larger: small blocks are carved from pages the VM asks realloc_fn
+ * for in chunks, and a page's unused room is held too. Chunks left empty by a collection go back
+ * to realloc_fn at the one after, or at once when the limit is in the way of a request.
+ */
 size_t js_vm_allocated_bytes(const JsVm *vm);
+size_t js_vm_held_bytes(const JsVm *vm);
 
 /*
  * True once the VM has hit an allocation failure it could not report cleanly —

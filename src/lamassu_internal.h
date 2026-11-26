@@ -5,6 +5,25 @@
 
 #include <string.h>
 
+/* 1 in a build with the address sanitizer (the test builds) */
+#if defined(__SANITIZE_ADDRESS__)
+#define JS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define JS_ASAN 1
+#endif
+#endif
+#ifndef JS_ASAN
+#define JS_ASAN 0
+#endif
+
+/* The small-block pool (js_pool.h): a block of JS_POOL_MAX bytes or fewer comes from a page the
+ * VM carves itself, one size class (a multiple of 16 bytes) to a page. */
+#define JS_POOL_MAX 256u
+#define JS_POOL_CLASSES (JS_POOL_MAX / 16u + 1u) /* class c holds blocks of 16c bytes; 0 is unused */
+struct JsPoolPage;
+struct JsPoolChunk;
+
 /*
  * Type of the asynchronous stop flag (JsVm.interrupt). sig_atomic_t is the
  * right choice wherever a signal handler might set it, but wasm has no signals
@@ -949,10 +968,11 @@ struct JsContext {
 struct JsVm {
     JsReallocFn realloc_fn;
     void *alloc_ud;
-    size_t bytes_live; /* all bytes obtained through js_realloc_raw */
+    size_t bytes_live; /* all bytes obtained through js_realloc_raw, as asked for: paces the
+                        * collector. What the host handed out for them is bytes_held, below */
     size_t external_bytes; /* host memory owned by live host objects: paces the
                             * collector (not charged against heap_limit) */
-    size_t heap_limit; /* 0 = unlimited; enforced at cell allocation */
+    size_t heap_limit; /* 0 = unlimited; caps bytes_held, enforced in js_realloc_raw */
     uint64_t rng_state; /* Math.random xorshift state */
     uint32_t hash_seed; /* per-VM string-hash seed; 0 unless the embedder set a
                          * seed, in which case it randomizes atom/property hashing
@@ -1006,6 +1026,19 @@ struct JsVm {
     JsJob *jobs_head, *jobs_tail;
     JsJob *jobs_free;    /* recycled job nodes */
     JsJob *running_job;  /* dequeued job currently executing; a GC root */
+
+    /* The allocator's own state (js_pool.h). Last, so that what the interpreter and the
+     * collector read stays where it was. */
+    size_t bytes_held; /* what the host allocator has handed out and not had back: the VM, the
+                        * pool's chunks and every block larger than JS_POOL_MAX. heap_limit caps it */
+    struct JsPoolPage *pool_avail[JS_POOL_CLASSES]; /* per class: pages with a block to give */
+    struct JsPoolPage *pool_empty;                  /* pages with no block in use: any class's */
+    struct JsPoolChunk *pool_chunks;                /* every chunk of pages had from the host */
+    uint32_t pool_pages;                            /* pages in those chunks */
+#if JS_ASAN
+    void *pool_q_head, *pool_q_tail; /* freed blocks kept out of use for a while, oldest first */
+    size_t pool_q_bytes;
+#endif
 };
 
 /* ---- value <-> cell ---- */
@@ -1116,6 +1149,9 @@ void *js_realloc_raw(JsVm *vm, void *ptr, size_t old_size, size_t new_size);
 /* Counted but exempt from heap_limit; only for the collector's own root array
  * and mark stack. See the rationale on the definition in js_vm.c. */
 void *js_realloc_internal(JsVm *vm, void *ptr, size_t old_size, size_t new_size);
+/* After a collection: chunks of the small-block pool that have stood empty since the one before
+ * go back to the host. Gives the bytes of the empty pages it still holds. */
+size_t js_pool_trim(JsVm *vm);
 
 /* Root slots reserved up front, while memory is still plentiful, so ordinary
  * nesting never has to grow the array mid-operation. */

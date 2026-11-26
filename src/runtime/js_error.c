@@ -613,8 +613,12 @@ bool js_error_capture(JsContext *ctx, JsObject *o, JsValue skip) {
             continue;
         }
         if (n < cap) {
+            /* cut to the frames found, by whose count the buffer is freed. The cut can fail (a
+             * short one moves into the small-block pool); the buffer then goes, by its own size */
             JsErrorFrame *t = n ? js_realloc_raw(ctx->vm, buf, (size_t)cap * sizeof *buf, (size_t)n * sizeof *buf)
-                                : (js_realloc_raw(ctx->vm, buf, (size_t)cap * sizeof *buf, 0), NULL);
+                                : NULL;
+            if (!t)
+                js_realloc_raw(ctx->vm, buf, (size_t)cap * sizeof *buf, 0);
             buf = t;
             if (n && !buf)
                 return false;

@@ -58,7 +58,8 @@ fiber," not a C-stack save/restore.
 ```c
 JsVm *js_vm_new(const JsVmConfig *cfg); // cfg may be NULL for defaults
 void  js_vm_free(JsVm *vm);
-size_t js_vm_allocated_bytes(const JsVm *vm);
+size_t js_vm_allocated_bytes(const JsVm *vm); // bytes the engine's data asked for
+size_t js_vm_held_bytes(const JsVm *vm);      // bytes held from realloc_fn: what heap_limit caps
 
 JsContext *js_context_new(JsVm *vm);
 void       js_context_free(JsContext *ctx);
@@ -75,7 +76,7 @@ typedef struct JsVmConfig {
     JsReallocFn realloc_fn; // NULL: use libc realloc
     void *alloc_ud;
     size_t gc_threshold;    // live bytes before first auto-collect; 0 = default
-    size_t heap_limit;      // hard cap on live bytes; 0 = unlimited
+    size_t heap_limit;      // hard cap on the bytes held from realloc_fn; 0 = unlimited
     uint64_t rng_seed;      // Math.random seed; 0 = fixed default (deterministic)
     bool gc_stress;         // collect at every safe point (for tests)
 } JsVmConfig;
@@ -91,13 +92,17 @@ one), past which the call throws `RangeError: Maximum call stack size
 exceeded`. Both are compile-time constants (`JS_MAX_FRAMES`,
 `JS_MAX_REENTRY` in `src/runtime/js_interp.c`).
 
-`heap_limit` is checked before each allocation, so the accounted total never
-exceeds it, and it covers bulk allocations (property maps, array element
-buffers, fiber stacks, the job queue) rather than only GC cell headers. It
-bounds *accounted* bytes, though, not process RSS: allocator metadata and
-size-class rounding are invisible to it. A host that needs a true RSS ceiling
-should enforce it in the `JsReallocFn` it supplies, which is the only place
-with the real numbers.
+`heap_limit` is checked before each allocation, so the total never exceeds it,
+and it covers bulk allocations (property maps, array element buffers, fiber
+stacks, the job queue) rather than only GC cell headers. What it caps is the
+memory held from `realloc_fn`, which `js_vm_held_bytes` reports: blocks of up
+to 256 bytes come out of 2 KB pages the engine takes from `realloc_fn` a few
+at a time (so `realloc_fn` is never asked for a small block), and those pages
+count whole. `js_vm_allocated_bytes` is the smaller figure, the bytes the
+engine's data asked for. Neither is process RSS: the metadata and rounding of
+the allocator behind `realloc_fn` are invisible to the engine. A host that
+needs a true RSS ceiling should enforce it in the `JsReallocFn` it supplies,
+which is the only place with the real numbers.
 
 One `JsVm` can host multiple `JsContext`s (independent realms sharing one
 heap/GC/atom table); a single context is enough for most embedders.

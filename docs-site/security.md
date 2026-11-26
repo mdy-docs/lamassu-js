@@ -110,7 +110,7 @@ stack of (max frames × locals) slots.
 
 ```c [C]
 JsVmConfig cfg = {0};
-cfg.heap_limit = 16 * 1024 * 1024;   // hard cap on live bytes
+cfg.heap_limit = 16 * 1024 * 1024;   // hard cap on the heap, in bytes
 JsVm *vm = js_vm_new(&cfg);
 JsContext *ctx = js_context_new(vm);
 
@@ -241,12 +241,19 @@ better to plan around them than to be surprised:
   Every such step is individually bounded, so this is a latency question
   rather than an unbounded one — but a hard deadline still wants an outer
   kill.
-- **`heap_limit` bounds accounted bytes, not process RSS.** The counter tracks
-  what the engine *requested*, so the allocator's own metadata and size-class
-  rounding are invisible to it, and a growing `realloc` may briefly hold the
-  old block and the new one at once. A host needing a true RSS ceiling should
-  enforce it in the `JsReallocFn` it supplies, which is the only place with
-  the real numbers.
+- **`heap_limit` bounds what the engine holds from its allocator, not process
+  RSS.** The counter tracks the bytes asked of the `JsReallocFn` (the pages
+  the engine keeps for small blocks included), so that allocator's own
+  metadata and rounding are invisible to it, and a growing `realloc` of a
+  large block may briefly hold the old block and the new one at once. A host
+  needing a true RSS ceiling should enforce it in the `JsReallocFn` it
+  supplies, which is the only place with the real numbers.
+- **Near the limit a large buffer can be refused early.** A buffer that grows
+  is refused at the limit without a collection (collections start only where
+  cells are made, which is what keeps a half-built object from being freed
+  under its builder), and the collector paces itself by the room left. A
+  single buffer wanting more than about half of the free room can still be
+  refused while garbage that would have made room is uncollected.
 
 ## Going deeper
 

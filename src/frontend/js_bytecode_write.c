@@ -222,6 +222,25 @@ static void write_header(OutBuf *b, uint32_t kind) {
     out_u32(b, kind);
 }
 
+/*
+ * The buffer becomes the caller's, cut to the bytes written: js_bytecode_free frees it by that
+ * length. The cut can fail (a short one moves into the small-block pool, which may have no room
+ * left under the heap limit); the buffer is then freed by the size it has, and that is an OOM.
+ */
+static bool out_finish(OutBuf *b, uint8_t **out, size_t *out_len) {
+    if (b->cap != b->len) {
+        uint8_t *trimmed = js_realloc_raw(b->vm, b->data, b->cap, b->len);
+        if (!trimmed) {
+            js_realloc_raw(b->vm, b->data, b->cap, 0);
+            return false;
+        }
+        b->data = trimmed;
+    }
+    *out = b->data;
+    *out_len = b->len;
+    return true;
+}
+
 bool js_bytecode_serialize(JsContext *ctx, JsValue fn, uint8_t **out, size_t *out_len) {
     if (!js_is_function(fn) || !js_value_is_cell(fn) ||
         js_value_cell(fn)->kind != JS_KIND_FUNCTION)
@@ -234,15 +253,7 @@ bool js_bytecode_serialize(JsContext *ctx, JsValue fn, uint8_t **out, size_t *ou
         js_realloc_raw(ctx->vm, b.data, b.cap, 0);
         return false;
     }
-    /* trim to exact length so js_bytecode_free's size is unambiguous */
-    if (b.cap != b.len) {
-        uint8_t *trimmed = js_realloc_raw(ctx->vm, b.data, b.cap, b.len);
-        if (trimmed)
-            b.data = trimmed;
-    }
-    *out = b.data;
-    *out_len = b.len;
-    return true;
+    return out_finish(&b, out, out_len);
 }
 
 void js_bytecode_free(JsContext *ctx, uint8_t *buf, size_t len) {
@@ -313,12 +324,5 @@ bool js_bc_serialize_module(JsContext *ctx, JsModule *m, uint8_t **out, size_t *
         js_realloc_raw(ctx->vm, b.data, b.cap, 0);
         return false;
     }
-    if (b.cap != b.len) {
-        uint8_t *trimmed = js_realloc_raw(ctx->vm, b.data, b.cap, b.len);
-        if (trimmed)
-            b.data = trimmed;
-    }
-    *out = b.data;
-    *out_len = b.len;
-    return true;
+    return out_finish(&b, out, out_len);
 }

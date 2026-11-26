@@ -49,7 +49,7 @@ public final class LamassuEngine {
     public struct Limits {
         /// Bytecode-instruction budget per evaluate() (0 = unlimited).
         public var fuel: UInt64
-        /// Hard cap on live guest heap bytes (0 = unlimited).
+        /// Hard cap on the bytes the guest heap holds (0 = unlimited): see `heldBytes`.
         public var heapLimit: Int
 
         public init(fuel: UInt64 = 0, heapLimit: Int = 0) {
@@ -137,9 +137,15 @@ public final class LamassuEngine {
         js_vm_interrupt(vm)
     }
 
-    /// Live bytes on the guest heap.
+    /// Bytes the guest heap's data asked for.
     public var allocatedBytes: Int {
         js_vm_allocated_bytes(vm)
+    }
+
+    /// Bytes the guest heap holds from the allocator, the pages it keeps for small blocks
+    /// included: what `Limits.heapLimit` caps.
+    public var heldBytes: Int {
+        js_vm_held_bytes(vm)
     }
 
     // MARK: - internals

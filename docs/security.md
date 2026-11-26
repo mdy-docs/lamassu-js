@@ -80,10 +80,20 @@ running — each subsequent instruction throws again until the fiber unwinds.
 **Heap bound.** `heap_limit` is enforced in `js_realloc_raw`, so it covers bulk
 allocations (property maps, array element buffers, fiber stacks, the job queue)
 and not merely GC cell headers — and it is a cap, not a target: the check runs
-before the allocation, so the accounted total never exceeds it. The collector's
-mark stack is charged too, sized from the cell count before marking begins
-rather than grown in the middle of it, where a refusal could not have been
-reported. Individual operations have their own ceilings:
+before the allocation, so the total never exceeds it. What it caps is the
+memory held from the host's `JsReallocFn` (`js_vm_held_bytes`): blocks of up to
+256 bytes come out of pages the engine takes from the host a few at a time, and
+those pages count whole, their unused room included. The collector's mark stack
+is charged too, sized from the cell count before marking begins rather than
+grown in the middle of it, where a refusal could not have been reported.
+
+A block that grows is refused at the limit without a collection. Collections
+start where cells are made (the safe points of the rooting contract, the ones
+`gc_stress` exercises), and under a limit the collector paces itself by the
+room left, so that garbage does not stand in a buffer's way for long. The cost
+is that a single buffer wanting more than about half of the free room can be
+refused while garbage that would have made room for it is still uncollected.
+Individual operations have their own ceilings:
 `JS_MAX_STRING_UNITS` for anything that builds a string (enforced in
 `js_string_cell_new` and `js_concat_cells`, so no string cell can exceed it, and
 in each builder's buffer, so none allocates past it before failing),
@@ -165,12 +175,12 @@ construction rather than by omission:
   builtin already running finishes its current step before the stop is seen.
   Every such step is individually bounded, so this is a latency question, not
   an unbounded one, but a hard deadline still wants an outer kill.
-- **`heap_limit` bounds accounted bytes, not process RSS.** `bytes_live` counts
-  what the engine *requested*, so the allocator's own metadata and size-class
-  rounding are invisible to it, and a growing `realloc` may briefly hold the old
-  block and the new one at once. A host that needs a true RSS ceiling should
-  enforce it in the `JsReallocFn` it supplies, which is the only place with the
-  real numbers.
+- **`heap_limit` bounds what the engine holds from its allocator, not process
+  RSS.** The count is of the bytes asked of the `JsReallocFn`, so that
+  allocator's own metadata and rounding are invisible to it, and a growing
+  `realloc` of a large block may briefly hold the old block and the new one at
+  once. A host that needs a true RSS ceiling should enforce it in the
+  `JsReallocFn` it supplies, which is the only place with the real numbers.
 
 Closed recently, listed because embeddings written against the old behaviour may
 still be compensating for them:
@@ -193,6 +203,18 @@ still be compensating for them:
   collector's own mark stack. That stack is now sized before marking rather than
   grown during it, so the one allocation the limit could not cover is gone; it
   used to overshoot by up to 20% of the cap on a heap of small cells.
+- A buffer allocated at the heap limit no longer runs a collection. It used to,
+  which made every growing block a safe point that existed only at the limit,
+  where `gc_stress` never looked: `new Array(n).fill(0)` in a heap filled to
+  its cap freed the array while its elements were being allocated, and a string
+  being interned went the same way when the atom table grew. A guest could pick
+  the moment by filling the heap. Collections now start only where cells are
+  made.
+- `heap_limit` caps the bytes held from the allocator (`js_vm_held_bytes`), not
+  the bytes requested (`js_vm_allocated_bytes`): small blocks are pooled, and
+  the pool's pages count whole. A VM and its first context hold about 217 KB
+  for the 149 KB they request (64-bit), so a limit set close to that floor
+  needs raising.
 
 ## Testing
 
@@ -208,6 +230,11 @@ specifically for this threat model:
 - `test_exec.c` exercises known use-after-free shapes under `gc_stress`, which
   collects at every safe point and so turns a missing root into a deterministic
   failure instead of a rare one.
+- `test_pool.c` runs scripts that fill the heap at several hundred different
+  limits, so that the limit falls on each kind of request in turn (a cell, a
+  buffer, a page for small blocks, the cut of an error's frames): the host never
+  hands out more than the limit, nothing is left behind, and under ASan nothing
+  is used after the collector freed it.
 
 When adding an opcode, add its row to the verifier's op-info table *and* check
 whether it touches runtime state the verifier models. Operand-stack depth and

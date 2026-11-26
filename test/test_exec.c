@@ -898,7 +898,7 @@ static void test_spent_in_native(void) {
 
 static void test_heap_limit(void) {
     RunOpts opts = {0};
-    opts.cfg.heap_limit = 200 * 1024;
+    opts.cfg.heap_limit = 512 * 1024;
     char *out;
     RunStatus st = run_src_opts(
         "let s = 'x'; while (true) { s = s + s; }", &opts, &out);
@@ -1228,7 +1228,7 @@ static void test_audit_regressions(void) {
     /* WS-E: heap_limit now bounds bulk (non-cell) growth, not just cell
      * headers — a large array build is stopped instead of overrunning. */
     RunOpts hl = {0};
-    hl.cfg.heap_limit = 200 * 1024;
+    hl.cfg.heap_limit = 512 * 1024;
     st = run_src_opts("let a = []; for (let i = 0; i < 1000000; i++) a[i] = i; a.length;", &hl, &out);
     CHECK(st == RUN_RUNTIME_ERR);
     CHECK(strstr(out, "memory") != NULL);
