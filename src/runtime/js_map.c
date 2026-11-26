@@ -10,7 +10,16 @@
  * The index is open addressing over positions; a tombstoned entry keeps its
  * position so the probe chains through it stay whole, and a rebuild — on
  * growth, or when tombstones outnumber the live — packs the array down.
+ *
+ * A map with room for no more than JS_MAP_SMALL entries has no index at all:
+ * its keys are interned, so finding one is a handful of pointer comparisons,
+ * which costs no more than hashing into an index and saves the index's
+ * allocation. Most objects a script makes — a point, a pair, an options
+ * record — never grow past it, and an object's first property then costs one
+ * allocation where it cost two.
  */
+
+#define JS_MAP_SMALL 8u
 
 void js_map_init(JsMap *m) {
     m->entries = NULL;
@@ -37,8 +46,12 @@ void js_map_free(JsVm *vm, JsMap *m) {
 }
 
 static JsMapEntry *js_map_find(const JsMap *m, const JsString *key) {
-    if (!m->index_cap)
+    if (!m->index_cap) { /* small, or empty: `used` is 0 to JS_MAP_SMALL */
+        for (uint32_t k = 0; k < m->used; k++)
+            if (m->entries[k].key == key)
+                return &m->entries[k];
         return NULL;
+    }
     uint32_t mask = m->index_cap - 1;
     uint32_t i = key->hash & mask;
     for (;;) {
@@ -52,20 +65,24 @@ static JsMapEntry *js_map_find(const JsMap *m, const JsString *key) {
     }
 }
 
-/* Rebuild with room for `ncap` entries: the live ones, packed, in order. */
+/* Rebuild with room for `ncap` entries: the live ones, packed, in order. The index comes with the
+ * first capacity over JS_MAP_SMALL and stays from then on (a capacity never shrinks). */
 static bool js_map_grow(JsVm *vm, JsMap *m, uint32_t ncap) {
-    uint32_t nidx = ncap * 2; /* load stays at or under a half */
+    uint32_t nidx = ncap > JS_MAP_SMALL ? ncap * 2 : 0; /* load stays at or under a half */
     JsMapEntry *ne = js_realloc_raw(vm, NULL, 0, entries_bytes(ncap));
     if (!ne)
         return false;
-    uint32_t *ni = js_realloc_raw(vm, NULL, 0, (size_t)nidx * sizeof *ni);
-    if (!ni) {
-        js_realloc_raw(vm, ne, entries_bytes(ncap), 0);
-        return false;
+    uint32_t *ni = NULL;
+    if (nidx) {
+        ni = js_realloc_raw(vm, NULL, 0, (size_t)nidx * sizeof *ni);
+        if (!ni) {
+            js_realloc_raw(vm, ne, entries_bytes(ncap), 0);
+            return false;
+        }
+        memset(ni, 0xff, (size_t)nidx * sizeof *ni); /* every slot JS_MAP_EMPTY */
     }
     memset(ne, 0, entries_bytes(ncap)); /* every attribute byte 0 too */
     uint8_t *na = (uint8_t *)(ne + ncap);
-    memset(ni, 0xff, (size_t)nidx * sizeof *ni); /* every slot JS_MAP_EMPTY */
     uint32_t mask = nidx - 1;
     uint32_t n = 0;
     for (uint32_t i = 0; i < m->used; i++) {
@@ -74,10 +91,12 @@ static bool js_map_grow(JsVm *vm, JsMap *m, uint32_t ncap) {
             continue;
         ne[n] = *e;
         na[n] = JS_MAP_ATTRS(m)[i];
-        uint32_t j = e->key->hash & mask;
-        while (ni[j] != JS_MAP_EMPTY)
-            j = (j + 1) & mask;
-        ni[j] = n;
+        if (nidx) {
+            uint32_t j = e->key->hash & mask;
+            while (ni[j] != JS_MAP_EMPTY)
+                j = (j + 1) & mask;
+            ni[j] = n;
+        }
         n++;
     }
     js_realloc_raw(vm, m->entries, entries_bytes(m->capacity), 0);
@@ -109,17 +128,28 @@ static bool key_index(const JsString *k, uint32_t *out) {
     return true;
 }
 
-/* Enumeration order of the entries at positions a and b: index keys first, by value; the rest by
- * position (insertion order). Total, since keys are distinct. */
-static bool order_before(const JsMap *m, uint32_t a, uint32_t b) {
-    if (m->by_name) { /* a module namespace: export names in code-unit order */
-        const JsString *ka = m->entries[a].key, *kb = m->entries[b].key;
+/* Whether key `ka`, inserted after `kb`, is enumerated before it: only an index key moves ahead of
+ * what came first (of a name, or of a greater index), or in a module namespace a lesser name. A
+ * sort by this is the enumeration order, the keys that are not indices staying as inserted. */
+static bool key_before(const JsMap *m, const JsString *ka, const JsString *kb) {
+    if (m->by_name) {
         uint32_t n = ka->length < kb->length ? ka->length : kb->length;
         for (uint32_t i = 0; i < n; i++)
             if (ka->units[i] != kb->units[i])
                 return ka->units[i] < kb->units[i];
         return ka->length < kb->length;
     }
+    uint32_t va, vb;
+    if (!key_index(ka, &va))
+        return false;
+    return !key_index(kb, &vb) || va < vb;
+}
+
+/* Enumeration order of the entries at positions a and b: index keys first, by value; the rest by
+ * position (insertion order). Total, since keys are distinct. */
+static bool order_before(const JsMap *m, uint32_t a, uint32_t b) {
+    if (m->by_name) /* a module namespace: export names in code-unit order */
+        return key_before(m, m->entries[a].key, m->entries[b].key);
     uint32_t va, vb;
     bool ia = key_index(m->entries[a].key, &va), ib = key_index(m->entries[b].key, &vb);
     if (ia != ib)
@@ -145,8 +175,9 @@ static void sift_down(const JsMap *m, uint32_t *perm, uint32_t root, uint32_t n)
 
 /*
  * Put the entries in enumeration order. It allocates nothing — the hash index (at least twice the
- * entries) holds the permutation while the entries are sorted, then is rebuilt — so it can run from
- * a host call that has no VM to allocate with (js_object_key_at). Packs tombstones out as it goes.
+ * entries) holds the permutation while the entries are sorted, then is rebuilt, and a small map,
+ * which has no index, is sorted where it lies — so it can run from a host call that has no VM to
+ * allocate with (js_object_key_at). Packs tombstones out as it goes.
  */
 void js_map_sort_keys(JsMap *m) {
     if (!m->unsorted)
@@ -166,6 +197,21 @@ void js_map_sort_keys(JsMap *m) {
     }
     m->used = n;
     m->count = n;
+    if (!m->index_cap) { /* small: a stable insertion sort of at most JS_MAP_SMALL entries */
+        for (uint32_t i = 1; i < n; i++) {
+            JsMapEntry e = m->entries[i];
+            uint8_t e_attrs = attrs[i];
+            uint32_t j = i;
+            while (j > 0 && key_before(m, e.key, m->entries[j - 1].key)) {
+                m->entries[j] = m->entries[j - 1];
+                attrs[j] = attrs[j - 1];
+                j--;
+            }
+            m->entries[j] = e;
+            attrs[j] = e_attrs;
+        }
+        return;
+    }
     uint32_t *perm = m->index; /* perm[k]: the position whose entry goes to k */
     for (uint32_t k = 0; k < n; k++)
         perm[k] = k;
@@ -215,7 +261,7 @@ bool js_map_set(JsVm *vm, JsMap *m, JsString *key, JsValue value) {
     if (m->used == m->capacity) {
         /* Mostly tombstones? Pack in place rather than doubling. */
         uint32_t ncap = m->count + 1 > m->capacity / 2
-                            ? (m->capacity ? m->capacity * 2 : 8)
+                            ? (m->capacity ? m->capacity * 2 : JS_MAP_SMALL / 2)
                             : m->capacity;
         if (!js_map_grow(vm, m, ncap))
             return false;
@@ -230,11 +276,13 @@ bool js_map_set(JsVm *vm, JsMap *m, JsString *key, JsValue value) {
         if (lk == JS_MAP_TOMBSTONE || !key_index(lk, &last) || last > v)
             m->unsorted = true;
     }
-    uint32_t mask = m->index_cap - 1;
-    uint32_t i = key->hash & mask;
-    while (m->index[i] != JS_MAP_EMPTY)
-        i = (i + 1) & mask;
-    m->index[i] = m->used;
+    if (m->index_cap) {
+        uint32_t mask = m->index_cap - 1;
+        uint32_t i = key->hash & mask;
+        while (m->index[i] != JS_MAP_EMPTY)
+            i = (i + 1) & mask;
+        m->index[i] = m->used;
+    }
     JsMapEntry *dst = &m->entries[m->used++];
     dst->key = key;
     dst->value = value;

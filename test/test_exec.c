@@ -314,6 +314,49 @@ static void test_objects_arrays(void) {
     expect_result("let shorthand = 7; let o = {shorthand}; o.shorthand;", "7");
 }
 
+/* A property map of up to eight entries has no hash index (js_map.c): its keys are compared in
+ * turn, and its enumeration order is sorted in place. The answers are V8's. */
+static void test_small_maps(void) {
+    expect_result("let o = {b: 1, 2: 1, a: 1, 1: 1}; Object.keys(o).join();",
+                  "1,2,b,a");
+    expect_result("let o = {a: 1, b: 2, c: 3, d: 4}; delete o.b; delete o.c; o.e = 5; o.b = 6; Object.keys(o).join() + '|' + o.b + o.e + o.c;",
+                  "a,d,e,b|65undefined");
+    expect_result("let o = {}; for (let i = 0; i < 100; i++) { o['k' + i] = i; if (i >= 2) delete o['k' + (i - 2)]; } Object.keys(o).join() + '|' + o.k99;",
+                  "k98,k99|99");
+    expect_result("let o = {b: 1}; Object.defineProperty(o, 'h', {value: 2, enumerable: false}); o[3] = 'x'; o[1] = 'y'; [Object.keys(o).join(), o.h, JSON.stringify(o)].join('|');",
+                  "1,3,b|2|{\"1\":\"y\",\"3\":\"x\",\"b\":1}");
+    expect_result("let o = {z: 0, 7: 1, y: 2, 3: 3}; Object.freeze(o); let r = Object.keys(o).join(); try { o.z = 9; } catch (e) { r += '|threw'; } r + '|' + o.z + o[7] + o.y + o[3];",
+                  "3,7,z,y|threw|0123");
+    expect_result("let o = {a: 1, 9: 2, b: 3, 4: 4}; delete o[9]; o[2] = 5; delete o.a; o.a = 6; Object.entries(o).join(';');",
+                  "2,5;4,4;b,3;a,6");
+    expect_result("let bad = [];\n"
+                  "for (let n = 0; n <= 20; n++) {\n"
+                  "  let o = {}, names = [], idx = [];\n"
+                  "  for (let i = 0; i < n; i++) {\n"
+                  "    if (i % 3 === 1) { let k = 100 - i; o[k] = i; idx.push(k); }\n"
+                  "    else { o['k' + i] = i; names.push('k' + i); }\n"
+                  "  }\n"
+                  "  idx.sort((a, b) => a - b);\n"
+                  "  let want = idx.map(String).concat(names).join();\n"
+                  "  if (Object.keys(o).join() !== want) bad.push('order ' + n);\n"
+                  "  for (let i = 0; i < n; i++) if (o[i % 3 === 1 ? 100 - i : 'k' + i] !== i) bad.push('value ' + n + ' ' + i);\n"
+                  "  if (o.missing !== undefined || 'k999' in o) bad.push('miss ' + n);\n"
+                  "  let keep = [];\n"
+                  "  for (let i = 0; i < n; i++) {\n"
+                  "    let k = i % 3 === 1 ? String(100 - i) : 'k' + i;\n"
+                  "    if (i % 2) delete o[k]; else keep.push(k);\n"
+                  "  }\n"
+                  "  let ki = keep.filter(k => k[0] !== 'k').sort((a, b) => a - b), kn = keep.filter(k => k[0] === 'k');\n"
+                  "  if (Object.keys(o).join() !== ki.concat(kn).join()) bad.push('after delete ' + n);\n"
+                  "  o.late = 1; o[5] = 2;\n"
+                  "  let ki2 = ki.concat(['5']).sort((a, b) => a - b);\n"
+                  "  if (Object.keys(o).join() !== ki2.concat(kn, ['late']).join()) bad.push('after add ' + n);\n"
+                  "  if (o.late !== 1 || o[5] !== 2) bad.push('late ' + n);\n"
+                  "}\n"
+                  "bad.length ? bad.join(';') : 'ok';",
+                  "ok");
+}
+
 static void test_destructuring(void) {
     expect_result("let [a, , b = 10] = [1, 2]; a + b;", "11");
     expect_result("let {p, q: {r} = {r: 5}} = {p: 2}; p + r;", "7");
@@ -1883,6 +1926,7 @@ int main(void) {
     test_function_vars();
     test_control_flow();
     test_objects_arrays();
+    test_small_maps();
     test_destructuring();
     test_logical_optional();
     test_update_ops();

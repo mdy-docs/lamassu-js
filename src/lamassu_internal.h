@@ -70,12 +70,14 @@ typedef struct JsMapEntry {
  * order; `unsorted` says an index key was appended behind a key that belongs
  * after it, and js_map_sort_keys puts the entries in that order. Every walk
  * that enumerates (rather than marks or frees) calls it first.
+ * A small map (room for 8 entries or fewer) has no index: `index` is NULL,
+ * `index_cap` 0, and a key is found by comparing the entries in turn.
  */
 typedef struct JsMap {
     JsMapEntry *entries; /* [0, used) written, in insertion order; NULL keys past that. The same
                           * allocation carries one JS_ATTR_* byte per entry after the last
                           * (JS_MAP_ATTRS), which moves with its entry and starts at 0. */
-    uint32_t *index;     /* hash slot -> entry position, or JS_MAP_EMPTY */
+    uint32_t *index;     /* hash slot -> entry position, or JS_MAP_EMPTY; NULL in a small map */
     uint32_t count;      /* live entries */
     uint32_t used;       /* entries written, tombstones included */
     uint32_t capacity;   /* length of `entries`, or 0 */

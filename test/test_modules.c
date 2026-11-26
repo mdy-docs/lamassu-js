@@ -1013,6 +1013,14 @@ static void test_declaration_rules(void) {
     eq_export("import * as ns from 'a'; import { y } from 'a';"
               "export const out = [y, ns.z, Object.keys(ns), JSON.stringify(ns)].join(' ');",
               "out", "1 2 y,z {\"y\":1,\"z\":2}");
+    /* a namespace lists its exports by name whatever order they were declared in: a few of them
+     * (a property map with no hash index, sorted in place) and more than eight (through the index) */
+    mod_add("few", "export const c = 1, a = 2, b = 3;");
+    eq_export("import * as ns from 'few'; export const out = Object.keys(ns).join('') + ns.a + ns.b + ns.c;",
+              "out", "abc231");
+    mod_add("many", "export const k = 1, b = 2, j = 3, a = 4, i = 5, c = 6, h = 7, d = 8, g = 9, e = 10, f = 11;");
+    eq_export("import * as ns from 'many'; export const out = Object.keys(ns).join('') + ns.k + ns.f;",
+              "out", "abcdefghijk111");
 
     /* a native that reads a namespace reads it as the script does: a [[Get]] of an export still
      * in its TDZ is the first error, a [[GetOwnProperty]] of it the second, and neither sees
