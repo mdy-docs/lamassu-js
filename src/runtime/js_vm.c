@@ -112,6 +112,7 @@ JsVm *js_vm_new(const JsVmConfig *cfg) {
         cfg && cfg->gc_threshold ? cfg->gc_threshold : JS_GC_DEFAULT_THRESHOLD;
     vm->gc_threshold = vm->gc_threshold_init;
     vm->gc_stress = cfg && cfg->gc_stress;
+    vm->slice = vm->gc_stress ? 3 : JS_SLICE;
     vm->heap_limit = cfg ? cfg->heap_limit : 0;
     /* under a limit the collector paces itself by the room left (js_gc_collect): from the start */
     if (vm->heap_limit && vm->gc_threshold > vm->heap_limit / 2)
@@ -312,6 +313,7 @@ JsContext *js_context_new(JsVm *vm) {
     ctx->fiber = NULL;
     ctx->fuel = 0;
     ctx->fuel_left = 0;
+    ctx->fuel_rest = 0;
     ctx->work_spent = false;
     ctx->fiber_pool_n = 0;
     ctx->error_pos = 0;

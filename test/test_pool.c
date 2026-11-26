@@ -9,8 +9,8 @@
  * From the outside, through scripts: the heap limit is a cap on what the host hands out, at any
  * limit and at the moment it runs out; memory a script let go of returns to the host.
  *
- * The one test file that includes the internal header: the allocator has no public face but the
- * two byte counts, and its promises are about single blocks.
+ * Includes the internal header (test_slices.c is the only other test file that does): the
+ * allocator has no public face but the two byte counts, and its promises are about single blocks.
  */
 #include <stdio.h>
 #include <stdlib.h>

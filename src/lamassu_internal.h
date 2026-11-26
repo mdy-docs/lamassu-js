@@ -571,6 +571,8 @@ typedef enum JsRunStatus {
     JS_RUN_ERROR = 1,
     JS_RUN_SUSPENDED = 2, /* parked at await */
     JS_RUN_READY = 3,     /* a module body parked at JS_OP_MODULE_READY (stop_at_ready) */
+    JS_RUN_AGAIN = 4,     /* the dispatch loop left at a slice's end, for advance_fiber to enter
+                           * it again (JsVm.slice); never seen outside advance_fiber */
 } JsRunStatus;
 
 /* ---- ES modules ---- */
@@ -902,6 +904,10 @@ struct JsContext {
      * writes its remainder back, so a script that keeps re-queueing microtasks
      * cannot mint a fresh budget per job. Re-armed by js_context_set_fuel. */
     uint64_t fuel_left;
+    /* While a top-level fiber runs: the part of the turn's remainder that is not in the running
+     * fiber's `fuel`, which counts down one slice at a time (JsVm.slice). The two together are
+     * what the turn has left; 0 outside a run, when fuel_left is the whole of it. */
+    uint64_t fuel_rest;
     /* The budget was spent by a native's work (js_work_settle), in the middle of the native: until
      * the error is thrown, the allocator refuses this context's guest allocations, so a native
      * allocating in a loop stops at its next allocation instead of running to the end, and the
@@ -1039,7 +1045,18 @@ struct JsVm {
     void *pool_q_head, *pool_q_tail; /* freed blocks kept out of use for a while, oldest first */
     size_t pool_q_bytes;
 #endif
+
+    /* The dispatch loop is left and entered again every `slice` instructions (advance_fiber).
+     * A WebAssembly engine compiles a function a second time, optimised, while its first code
+     * runs, and V8 switches to the new code only at the function's next call: a script that ran
+     * in one call of the loop stayed on the first code to its end, three times slower. The
+     * count is the fuel's (a fiber's `fuel` is the current slice of the budget), so it costs
+     * the loop nothing. JS_SLICE unless gc_stress, which makes it a few instructions, so that
+     * the tests leave and re-enter everywhere. */
+    uint64_t slice;
 };
+
+#define JS_SLICE (UINT64_C(1) << 16)
 
 /* ---- value <-> cell ---- */
 

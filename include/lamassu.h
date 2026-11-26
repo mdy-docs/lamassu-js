@@ -112,7 +112,8 @@ typedef struct JsVmConfig {
     size_t gc_threshold;    /* live bytes before first auto-collect; 0 = default */
     size_t heap_limit;      /* hard cap on the bytes held from realloc_fn; 0 = unlimited */
     uint64_t rng_seed;      /* Math.random seed; 0 = fixed default (deterministic) */
-    bool gc_stress;         /* collect at every safe point (for tests) */
+    bool gc_stress;         /* for tests: collect at every safe point, and leave and enter the
+                             * dispatch loop again every few instructions */
 } JsVmConfig;
 
 /*

@@ -3106,11 +3106,21 @@ run:; /* (re)load the top frame */
              * sticky: the handler a guest jumps to throws again on its own
              * first instruction, and no try/catch can absorb the stop and keep
              * running. Neither clears itself — fuel is re-armed by
-             * js_context_set_fuel, the flag by js_vm_clear_interrupt. */
+             * js_context_set_fuel, the flag by js_vm_clear_interrupt.
+             *
+             * The count is of a slice of the budget (JsVm.slice), so 0 is most often a
+             * slice's end: the loop is left with nothing done and advance_fiber enters it
+             * again at this instruction, on the next slice. Nothing is called for that here:
+             * what this function's cold paths call is the register allocator's business too
+             * (RT_THROW_PENDING above). */
             if (--fb->fuel == 0 || vm->interrupt) {
                 if (vm->interrupt) {
                     fb->fuel++; /* not our budget that ran out; leave it intact */
                     RT_THROW(JS_MSG_INTERRUPT);
+                }
+                if (ctx->fuel_rest) { /* more of the turn: advance_fiber gives the next slice */
+                    fb->frames[fb->frame_count - 1].ip = ip;
+                    return JS_RUN_AGAIN;
                 }
                 fb->fuel = 1;
                 RT_THROW(JS_MSG_BUDGET);
@@ -4369,6 +4379,13 @@ on_error:
 
 /* ---- fiber entry ---- */
 
+/* The dispatch loop is called through this, which no optimiser can see through. Each entry has
+ * to be a call of its own for a WebAssembly engine to take it as the moment to switch to the
+ * loop's optimised code (JsVm.slice); run_fiber has one caller, so the compiler or the wasm
+ * linker's optimiser would otherwise inline it there, and the loop that re-enters it would
+ * stay inside one call. */
+static JsRunStatus (*const volatile run_fiber_entry)(JsContext *, JsFiber *, JsValue *) = run_fiber;
+
 /* The fuel a fiber starts (or restarts) with: the caller's remainder, as spawn_fiber explains. */
 static uint64_t fiber_start_fuel(JsContext *ctx) {
     if (ctx->fiber)
@@ -4572,9 +4589,31 @@ static JsRunStatus advance_fiber(JsContext *ctx, JsFiber *fb, JsValue *out) {
             js_work_debt = 0;
         js_running_ctx = ctx;
         ctx->reentry_depth++;
-        st = run_fiber(ctx, fb, out);
+        /* A top-level fiber arrives with the whole of what the turn has left: it keeps a slice
+         * and the context the rest, which the fibers started under it draw on as it does. */
+        if (!saved && fb->fuel > ctx->vm->slice) {
+            ctx->fuel_rest = fb->fuel - ctx->vm->slice;
+            fb->fuel = ctx->vm->slice;
+        }
+        /* Entered again at each slice's end. The fiber running then may be an async callee that
+         * FB's loop took on (async_inline_start): the loop goes on with whichever is running. */
+        JsFiber *cur = fb;
+        while ((st = run_fiber_entry(ctx, cur, out)) == JS_RUN_AGAIN) {
+            /* The running fiber's count reached 0 at an instruction, with more of the turn left
+             * (the loop throws the budget's error itself when there is none): it has the next
+             * slice, and one more for that instruction, which is counted a second time when the
+             * loop is entered again. So the count stays exact. */
+            cur = ctx->fiber;
+            uint64_t take = ctx->fuel_rest < ctx->vm->slice ? ctx->fuel_rest : ctx->vm->slice;
+            ctx->fuel_rest -= take;
+            cur->fuel = take + 1;
+        }
         ctx->reentry_depth--;
         js_work_settle(); /* this fiber's work, before its fuel goes back */
+        if (!saved) {
+            fb->fuel += ctx->fuel_rest;
+            ctx->fuel_rest = 0;
+        }
         js_running_ctx = outer;
         if (outer != ctx) /* under a unit of this context's is dropped with it */
             js_work_debt = outer ? outer_debt : 0;
@@ -5546,11 +5585,28 @@ bool js_native_charge(JsContext *ctx) {
 uint64_t js_fuel_remaining(JsContext *ctx) {
     if (!ctx->fuel)
         return UINT64_MAX;
-    return ctx->fiber ? ctx->fiber->fuel : ctx->fuel_left;
+    return (ctx->fiber ? ctx->fiber->fuel : ctx->fuel_left) + ctx->fuel_rest;
 }
 
 _Thread_local JsContext *js_running_ctx;
 _Thread_local uint64_t js_work_debt;
+
+/* N units off what the turn has left: FUEL (the running fiber's slice, or outside a run the
+ * turn's remainder) and ctx->fuel_rest behind it. A charge the slice cannot pay leaves it at 1
+ * with the remainder in fuel_rest, and the loop's next instruction takes the next slice from
+ * there. False, with nothing changed, when N is all there is or more: the budget is spent. */
+static bool fuel_charge(JsContext *ctx, uint64_t *fuel, uint64_t n) {
+    if (*fuel > n) {
+        *fuel -= n;
+        return true;
+    }
+    uint64_t total = *fuel + ctx->fuel_rest;
+    if (total <= n)
+        return false;
+    ctx->fuel_rest = total - n - 1;
+    *fuel = 1;
+    return true;
+}
 
 /* The work counted so far, charged to the running fiber's fuel (lamassu_internal.h). A budget it
  * spends is left at 1, where the dispatch loop throws at its next instruction; nothing is thrown
@@ -5562,13 +5618,15 @@ void js_work_settle(void) {
     if (!ctx || !ctx->fuel || !n)
         return;
     uint64_t *fuel = ctx->fiber ? &ctx->fiber->fuel : &ctx->fuel_left;
-    if (*fuel > n) {
-        *fuel -= n;
-    } else if (*fuel > 1) { /* spent here: the dispatch loop throws at its next instruction, and
-                             * until then (the rest of the native this work is in) the allocator
-                             * refuses. Already at 1, the budget's error is on its way (this is
-                             * the unwinding's own work) and nothing is refused. */
+    if (fuel_charge(ctx, fuel, n))
+        return;
+    if (*fuel + ctx->fuel_rest > 1) { /* spent here: the dispatch loop throws at its next
+                                       * instruction, and until then (the rest of the native this
+                                       * work is in) the allocator refuses. Already at 1, the
+                                       * budget's error is on its way (this is the unwinding's
+                                       * own work) and nothing is refused. */
         *fuel = 1;
+        ctx->fuel_rest = 0;
         ctx->work_spent = true;
     }
 }
@@ -5581,12 +5639,10 @@ bool js_native_charge_n(JsContext *ctx, uint64_t n) {
     if (ctx->vm->interrupt)
         return fail_ascii(ctx, JS_MSG_INTERRUPT);
     uint64_t *fuel = ctx->fiber ? &ctx->fiber->fuel : ctx->fuel ? &ctx->fuel_left : NULL;
-    if (fuel) {
-        if (*fuel <= n) { /* spent: 1 is where the dispatch loop leaves it too */
-            *fuel = 1;
-            return fail_ascii(ctx, JS_MSG_BUDGET);
-        }
-        *fuel -= n;
+    if (fuel && !fuel_charge(ctx, fuel, n)) { /* spent: 1 is where the dispatch loop leaves it too */
+        *fuel = 1;
+        ctx->fuel_rest = 0;
+        return fail_ascii(ctx, JS_MSG_BUDGET);
     }
     return true;
 }
