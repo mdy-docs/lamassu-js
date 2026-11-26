@@ -4,6 +4,7 @@
  * is what we assert. A `defer(v)` host native returns a promise resolved with
  * v on the *next* drain step, exercising real host-driven suspension.
  */
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,11 +112,17 @@ static bool native_reject_later2(JsContext *ctx, JsValue this_val, const JsValue
     return true;
 }
 
+/* The budgets run() arms: g_fuel for the module's run and the drain it feeds, g_fuel_flush (when
+ * g_rearm) for the turn the host starts by settling its deferred promises. 0 is no budget. */
+static uint64_t g_fuel, g_fuel_flush;
+static bool g_rearm;
+
 static char *run(const char *src, bool stress, bool *ok) {
     CountAlloc ca = {0, 0};
     JsVmConfig cfg = {.realloc_fn = count_realloc, .alloc_ud = &ca, .gc_stress = stress};
     JsVm *vm = js_vm_new(&cfg);
     JsContext *ctx = js_context_new(vm);
+    js_context_set_fuel(ctx, g_fuel);
     g_deferred.vm = vm;
     g_deferred.count = 0;
     memset(g_reject_flag, 0, sizeof g_reject_flag);
@@ -150,6 +157,8 @@ static char *run(const char *src, bool stress, bool *ok) {
         JsValue res = js_promise_result(p);
         js_gc_protect(vm, &res);
         /* settle any deferred host promises, then re-drain */
+        if (g_rearm)
+            js_context_set_fuel(ctx, g_fuel_flush);
         flush_deferred(ctx);
         /* For a module that awaited a host promise, the completion value
          * arrives after js_run_module returns; scripts assign it to global
@@ -499,6 +508,62 @@ static void test_fuel_covers_microtasks(void) {
 }
 
 /*
+ * A fiber parked at an await kept the fuel it had when it parked, and gave that back to the
+ * turn when it next stopped: whatever the jobs in between had spent was forgotten. Beside an
+ * async function that awaits in a loop, a job that re-queues itself ran 400 rounds of 2000
+ * iterations on a budget that pays for about ten, and would have run any number. A resumed
+ * fiber now runs on what the turn has left, as a new one does.
+ */
+static long rounds_under(const char *src, bool stress) {
+    bool ok;
+    g_fuel = 100000;
+    char *out = run(src, stress, &ok);
+    g_fuel = 0;
+    long n = atol(out);
+    free(out);
+    return n;
+}
+static void test_fuel_covers_resumed_awaits(void) {
+#define ROUNDS "OUT = 0; let rounds = 0;" \
+               "function t() { OUT = ++rounds; for (let i = 0; i < 2000; i++); if (rounds < 400) Promise.resolve().then(t); }"
+    for (int stress = 0; stress < 2; stress++) {
+        long alone = rounds_under(ROUNDS "t(); 1;", stress);
+        long beside = rounds_under(ROUNDS "async function a() { for (;;) { await null; if (rounds >= 400) return; } }"
+                                          "a(); t(); 1;", stress);
+        checks_run++;
+        if (alone < 2 || alone >= 400 || beside < 2 || beside > alone) {
+            checks_failed++;
+            fprintf(stderr, "FAIL%s: a job ran %ld rounds on the budget beside an awaiting function, %ld alone\n",
+                    stress ? " (stress)" : "", beside, alone);
+        }
+    }
+#undef ROUNDS
+
+    /* A fiber parked in one turn and resumed in the next runs on the next turn's budget, not on
+     * what it had left: more of it, less of it, none where there was one and one where there
+     * was none. The module's completion value (1) is what shows when OUT was never assigned. */
+    static const char *const body = "OUT = undefined; async function a() { await defer(0); let n = 0;"
+                                    "for (let i = 0; i < 20000; i++) n++; OUT = n; } a(); 1;";
+    static const struct {
+        uint64_t first, second;
+        const char *expected;
+    } turns[] = {
+        {5000, 1000000, "20000"}, /* the fiber parked with under 5000 */
+        {1000000, 5000, "1"},     /* and with nearly a million */
+        {5000, 0, "20000"},
+        {0, 5000, "1"},
+    };
+    for (size_t i = 0; i < sizeof turns / sizeof turns[0]; i++) {
+        g_fuel = turns[i].first;
+        g_fuel_flush = turns[i].second;
+        g_rearm = true;
+        eq(body, turns[i].expected);
+        g_fuel = g_fuel_flush = 0;
+        g_rearm = false;
+    }
+}
+
+/*
  * The recycled-job free list must not grow without bound. It used to keep
  * every node it ever allocated, which was invisible until heap_limit started
  * being enforced against it: a guest that queues a microtask per turn churns
@@ -554,6 +619,7 @@ static void test_job_pool_is_bounded(void) {
 int main(void) {
     test_job_pool_is_bounded();
     test_fuel_covers_microtasks();
+    test_fuel_covers_resumed_awaits();
     test_then();
     test_async_await();
     test_host_defer();

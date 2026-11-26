@@ -4621,6 +4621,10 @@ void js_resume_fiber(JsContext *ctx, JsFiber *fb, JsValue value, bool is_throw) 
     } else {
         fb->stack[fb->sp - 1] = value; /* replace operand with the settled value */
     }
+    /* On what the turn has left now, as a fiber that starts does: the fuel it parked with is
+     * from before the jobs that ran since (and, handed back to the turn when it stops again,
+     * undid what they spent), or from another turn and another budget altogether. */
+    fb->fuel = fiber_start_fuel(ctx);
     JsValue tmp;
     advance_fiber(ctx, fb, &tmp);
 }

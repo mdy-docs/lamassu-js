@@ -215,6 +215,13 @@ still be compensating for them:
   the pool's pages count whole. A VM and its first context hold about 217 KB
   for the 149 KB they request (64-bit), so a limit set close to that floor
   needs raising.
+- An async function resumed after an `await` runs on what the turn's budget has
+  left. It used to resume with the fuel it had when it parked, and to hand that
+  back to the turn when it stopped again, so whatever other jobs had spent in
+  between was forgotten: beside a function that awaits in a loop, a job that
+  re-queued itself ran without end under any budget. And a function parked in
+  one turn was stopped in the next by the first turn's remainder, or ran
+  unbounded under a budget set after it parked.
 
 ## Testing
 
