@@ -143,18 +143,36 @@ uint32_t js_to_uint32(double d) {
     return (pun.u >> 63) ? (uint32_t)(0u - bits) : bits;
 }
 
+/* A long text is work (lamassu_internal.h): its blanks and digits are counted as they are read,
+ * a piece at a time, and a budget they spend ends the reading. What is returned then is NaN and
+ * not the text's number: nothing is to keep it, and an operator or a native that would asks
+ * js_work_spent() and fails instead (js_op_to_number, the interpreter's operands). */
+#define JS_NAN (__builtin_nan(""))
+#define READ_STEP(per)                  \
+    do {                                \
+        if (js_work_step(&steps, (per))) \
+            return JS_NAN;              \
+    } while (0)
+#define READ_DONE(per) (js_work((uint64_t)steps * (per)), steps = 0)
+
 double js_units_to_number(const uint16_t *units, size_t len) {
     size_t i = 0;
+    uint32_t steps = 0;
     while (i < len && (units[i] == ' ' || units[i] == '\t' || units[i] == '\n' ||
                        units[i] == '\r' || units[i] == 0x0B || units[i] == 0x0C ||
-                       units[i] == 0xA0 || units[i] == 0xFEFF))
+                       units[i] == 0xA0 || units[i] == 0xFEFF)) {
         i++;
+        READ_STEP(JS_WORK_UNIT);
+    }
     size_t end = len;
     while (end > i && (units[end - 1] == ' ' || units[end - 1] == '\t' ||
                        units[end - 1] == '\n' || units[end - 1] == '\r' ||
                        units[end - 1] == 0x0B || units[end - 1] == 0x0C ||
-                       units[end - 1] == 0xA0 || units[end - 1] == 0xFEFF))
+                       units[end - 1] == 0xA0 || units[end - 1] == 0xFEFF)) {
         end--;
+        READ_STEP(JS_WORK_UNIT);
+    }
+    READ_DONE(JS_WORK_UNIT);
     if (i == end)
         return 0.0; /* empty / whitespace-only */
 
@@ -163,7 +181,6 @@ double js_units_to_number(const uint16_t *units, size_t len) {
         neg = units[i] == '-';
         i++;
     }
-#define JS_NAN (__builtin_nan(""))
     if (i == end)
         return JS_NAN;
 
@@ -201,7 +218,9 @@ double js_units_to_number(const uint16_t *units, size_t len) {
             if (dv >= radix)
                 return JS_NAN;
             v = v * radix + dv;
+            READ_STEP(JS_WORK_DIGIT);
         }
+        READ_DONE(JS_WORK_DIGIT);
         return v;
     }
 
@@ -220,6 +239,7 @@ double js_units_to_number(const uint16_t *units, size_t len) {
         }
         i++;
         any = true;
+        READ_STEP(JS_WORK_UNIT);
     }
     if (i < end && units[i] == '.') {
         i++;
@@ -234,6 +254,7 @@ double js_units_to_number(const uint16_t *units, size_t len) {
             }
             i++;
             any = true;
+            READ_STEP(JS_WORK_UNIT);
         }
     }
     if (!any)
@@ -251,15 +272,22 @@ double js_units_to_number(const uint16_t *units, size_t len) {
             if (exp_part < 100000)
                 exp_part = exp_part * 10 + (units[i] - '0');
             i++;
+            READ_STEP(JS_WORK_UNIT);
         }
         if (eneg)
             exp_part = -exp_part;
     }
+    READ_DONE(JS_WORK_UNIT);
     if (i != end)
+        return JS_NAN;
+    /* more digits than a double holds: every one is read again, into the exact decimal */
+    if (dropped && !js_work_ahead((uint64_t)(end - num_start) * (JS_WORK_DIGIT - JS_WORK_UNIT)))
         return JS_NAN;
     double v = dropped ? js_k_decimal(units + num_start, end - num_start) : js_make_double(mant, exp_part + exp_adjust);
     return neg ? -v : v;
 }
+#undef READ_STEP
+#undef READ_DONE
 
 /* ---- double -> shortest decimal string ---- */
 

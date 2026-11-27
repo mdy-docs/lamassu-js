@@ -10,6 +10,7 @@
 
 static int checks_run;
 static int checks_failed;
+static size_t run_heap_limit; /* the heap limit of the next runs; 0 = none */
 
 typedef struct {
     long net_bytes;
@@ -39,7 +40,10 @@ static void *count_realloc(void *ud, void *ptr, size_t old_size, size_t new_size
  * (compile or runtime; the error text is returned either way). */
 static char *run(const char *src, bool stress, bool *ok) {
     CountAlloc ca = {0, 0};
-    JsVmConfig cfg = {.realloc_fn = count_realloc, .alloc_ud = &ca, .gc_stress = stress};
+    JsVmConfig cfg = {.realloc_fn = count_realloc,
+                      .alloc_ud = &ca,
+                      .gc_stress = stress,
+                      .heap_limit = run_heap_limit};
     JsVm *vm = js_vm_new(&cfg);
     JsContext *ctx = js_context_new(vm);
     size_t len = strlen(src);
@@ -91,9 +95,9 @@ static void eq_mode(const char *src, const char *expected, bool stress) {
     free(out);
 }
 
-/* gc_stress collects at every allocation and a compiled pattern is a large
- * cell, so blanket stress is slow; eq() runs normal, GC-sensitive cases get
- * eq_s() (normal + stress). */
+/* gc_stress collects at every allocation and a pattern makes a dozen of them
+ * to compile and as many again for its first match, so blanket stress is
+ * slow; eq() runs normal, GC-sensitive cases get eq_s() (normal + stress). */
 static void eq(const char *src, const char *expected) {
     eq_mode(src, expected, false);
 }
@@ -364,6 +368,154 @@ static void test_lifecycle(void) {
     eq_s("const r = /(\\w)/; r.exec('hi')[1];", "h");
 }
 
+/*
+ * Two groups may share a name when no match can take both (they sit in
+ * different alternatives). The name then reads the group that took part,
+ * wherever it is read: groups, indices.groups, a replacer's last argument,
+ * $<name> in a replacement and \k<name> in the pattern. Each name is one
+ * property, in the order the names first appear.
+ */
+static void test_duplicate_names(void) {
+#define DUP "const re = /(?<n>a)|(?<m>x)|(?<n>b)/;"
+#define SHOW "g.n + '|' + g.m + '|' + Object.keys(g).join();"
+    eq_s(DUP "const g = re.exec('a').groups;" SHOW, "a|undefined|n,m");
+    eq_s(DUP "const g = re.exec('b').groups;" SHOW, "b|undefined|n,m");
+    eq(DUP "const g = re.exec('x').groups;" SHOW, "undefined|x|n,m");
+    eq(DUP "re.exec('q');", "null");
+    eq_s("const g = /(?<n>a)|(?<m>x)|(?<n>b)/d.exec('zb').indices.groups;"
+         "g.n.join() + '|' + g.m + '|' + Object.keys(g).join();",
+         "1,2|undefined|n,m");
+    eq("const g = /(?<n>a)|(?<m>x)|(?<n>b)/d.exec('zx').indices.groups;"
+       "g.n + '|' + g.m.join() + '|' + Object.keys(g).join();",
+       "undefined|1,2|n,m");
+    eq_s("'a-b-x'.replace(/(?<n>a)|(?<m>x)|(?<n>b)/g, '[$<n>|$<m>]');", "[a|]-[b|]-[|x]");
+    eq("'a-b-x'.replaceAll(/(?<n>a)|(?<m>x)|(?<n>b)/g, '[$<n>|$<m>|$<zz>]');",
+       "[a||]-[b||]-[|x|]");
+    eq_s("'a-b-x'.replace(/(?<n>a)|(?<m>x)|(?<n>b)/g,"
+         "  (...a) => { const g = a[a.length - 1]; return '<' + g.n + ',' + g.m + '>'; });",
+         "<a,undefined>-<b,undefined>-<undefined,x>");
+    eq("[...'ab'.matchAll(/(?<n>a)|(?<n>b)/g)].map((m) => m.groups.n).join();", "a,b");
+    eq("'a,b'.split(/(?<n>,)|(?<n>;)/).join('|');", "a|,||b");
+    /* the same two names in both orders: a date written either way */
+#define DATE "/(?<y>\\d{4})-(?<m>\\d\\d)|(?<m>\\d\\d)\\/(?<y>\\d{4})/"
+    eq("const g = '2026-11'.match(" DATE ").groups; g.y + '.' + g.m + '|' + Object.keys(g).join();",
+       "2026.11|y,m");
+    eq("const g = '11/2026'.match(" DATE ").groups; g.y + '.' + g.m + '|' + Object.keys(g).join();",
+       "2026.11|y,m");
+    eq_s("'11/2026'.replace(" DATE ", '$<y>.$<m>');", "2026.11");
+    eq("/(?:(?<n>a)|(?<n>b))\\k<n>/.exec('abb')[0];", "bb");
+    eq("/(?:(?<n>a)|(?<n>b))+\\k<n>/.exec('abb')[0];", "abb");
+    /* a name used twice where one match could take both is still refused */
+    err("new RegExp('(?<n>a)(?<n>b)');",
+        "SyntaxError: Invalid regular expression: /(?<n>a)(?<n>b)/: Duplicate capture group name");
+    err("new RegExp('(?<n>a)|(?:(?<n>b)(?<n>c))');",
+        "SyntaxError: Invalid regular expression: /(?<n>a)|(?:(?<n>b)(?<n>c))/: Duplicate capture "
+        "group name");
+    err("new RegExp('(?<n>a)\\\\k<q>');",
+        "SyntaxError: Invalid regular expression: /(?<n>a)\\k<q>/: Invalid named capture referenced");
+#undef DUP
+#undef SHOW
+#undef DATE
+}
+
+/*
+ * A compiled pattern and its match state are as large as the pattern needs:
+ * the name table exists only when a group is named and grows with them, so do
+ * the class table, the lookaround depth, the backtrack stack and the table of
+ * failed paths. Each of these starts small, so these cases cross every growth.
+ */
+static void test_sized_by_need(void) {
+#define MANY                                                                      \
+    "const p = []; for (let i = 0; i < 40; i++) p.push('(?<g' + i + '>x' + i + ';)');" \
+    "const re = new RegExp(p.join('|') + '|(?<last>q)\\\\k<last>');"
+    eq_s(MANY "const m = re.exec('--x25;');"
+              "m.index + '|' + m.groups.g25 + '|' + m.groups.g24 + '|' + Object.keys(m.groups).length;",
+         "2|x25;|undefined|41");
+    eq(MANY "const m = re.exec('aqqa'); m.index + '|' + m[0] + '|' + m.groups.last + '|' + m.groups.g39;",
+       "1|qq|q|undefined");
+    eq(MANY "'x39;x0;'.replace(re, '$<g39>!');", "x39;!x0;");
+    eq(MANY "'x39;x0;'.replace(new RegExp(re.source, 'g'),"
+            "  (...a) => Object.keys(a[a.length - 1]).length);",
+       "4141");
+    /* a name on the tenth group, after nine without */
+    eq_s("const q = []; for (let i = 0; i < 9; i++) q.push('(u' + i + ')'); q.push('(?<ten>t)');"
+         "const m = new RegExp(q.join('|')).exec('zt');"
+         "m.index + '|' + m.groups.ten + '|' + m.length + '|' + Object.keys(m.groups).join();",
+         "1|t|11|ten");
+    /* no names: no groups object, and nothing to read a name from */
+    eq("const m = /(a)(b)?/.exec('a'); m.groups + '|' + 'a'.replace(/(a)/, '[$<n>]');",
+       "undefined|[$<n>]");
+    /* thirty classes */
+#define CLASSES                                                                   \
+    "const c = []; for (let i = 0; i < 30; i++)"                                  \
+    "  c.push('[' + String.fromCharCode(97 + i % 26) + '0-9]');"                  \
+    "const re = new RegExp(c.join(''));"
+    eq_s(CLASSES "re.test('abcdefghijklmnopqrstuvwxyzabcd') + '|' +"
+                 "re.test('abcdefghijklmnopqrstuvwxyzabce') + '|' +"
+                 "re.exec('__1b3d5f7h9j1l3n5p7r9t1v3x5z7b9d')[0].length;",
+         "true|false|30");
+    /* lookarounds inside lookarounds, five and twelve deep */
+    eq("/(?=a(?=b(?=c(?!d(?=e)))))abc/.test('abcdf') + '|' +"
+       "/(?=a(?=b(?=c(?!d(?=e)))))abc/.test('abcde') + '|' +"
+       "/(?<=a(?<=(?<!c)a))b/.exec('caab').index;",
+       "true|false|3");
+    eq_s("let s = ''; for (let d = 0; d < 12; d++) s = '(?=' + s + 'a)';"
+         "new RegExp(s + 'a+').exec('baaa')[0];",
+         "aaa");
+    /* thousands of saved choices, and thousands of paths that fail */
+    eq("/^(?:a|ab|b)*c$/.test('ab'.repeat(3000) + 'c') + '|' +"
+       "/^(a|b)*?c/.exec('ab'.repeat(2000) + 'c')[0].length;",
+       "true|4001");
+    eq("/^(?:a|aa)+$/.test('a'.repeat(40) + 'b') + '|' + /(?:x{0,3}a){2,}c/.test('a'.repeat(60));",
+       "false|false");
+    /* Two thousand patterns, each matched once and all kept: a few kilobytes
+     * each. When a pattern was a fixed 21 KB and its first match took 370 KB
+     * more, this needed over half a gigabyte. */
+    run_heap_limit = 32u << 20;
+    eq("const a = [];"
+       "for (let i = 0; i < 2000; i++) {"
+       "  const r = new RegExp('(?<k>[a-f]+)' + i + '$');"
+       "  if (!r.test('zzabc' + i)) throw new Error('no match');"
+       "  a.push(r);"
+       "}"
+       "a.length;",
+       "2000");
+    run_heap_limit = 0;
+#undef MANY
+#undef CLASSES
+}
+
+/* A greedy loop saves a choice for every time round, so a long run of matching text needs a deep
+ * backtrack stack. The engine bounded it at 2^19 entries and gave up as "no match":
+ * /^[a-z]+$/.test(s) was false for 600,000 letters. The stack is bounded in bytes now (64 MB, as
+ * V8's is), a match that needs more throws what V8 throws, and one that fits is right. */
+static void test_deep_matches(void) {
+    eq("const s = 'abcdefgh'.repeat(75000);"
+       "/^[a-z]+$/.test(s) + '|' + /^.*$/.test(s) + '|' + /[a-z]+/.exec(s)[0].length + '|' +"
+       "s.replace(/(\\w)+/, '$1') + '|' + /^(?:ab|cd|ef|gh)+$/.test(s) + '|' + /^(\\w)+?$/.test(s);",
+       "true|true|600000|h|true|true");
+    /* past the bound: the error, catchable, and the pattern and the context are fit for use after */
+    err("/^(?:(a)|(b)|(c)|(d)|(e)|(f)|(g)|(h))*$/.test('abcdefgh'.repeat(60000));",
+        "RangeError: Maximum call stack size exceeded");
+    eq("const re = /^(?:(a)|(b)|(c)|(d)|(e)|(f)|(g)|(h))*$/, s = 'abcdefgh'.repeat(60000);"
+       "let m = ''; try { re.test(s); } catch (e) { m = e.name + ': ' + e.message; }"
+       "let n = ''; try { s.replace(re, ''); } catch (e) { n = e.name; }"
+       "m + '|' + n + '|' + re.test('abc') + '|' + re.test(s.slice(0, 8000)) + '|' + re.exec('hgx');",
+       "RangeError: Maximum call stack size exceeded|RangeError|true|true|null");
+    /* not a search's every start position in turn, which was the step budget's error instead */
+    err("/[a-z]+\\d/.exec('abcdefgh'.repeat(150000));", "RangeError: Maximum call stack size exceeded");
+    /* a heap limit below the stack's bound refuses first, and that is out of memory */
+    run_heap_limit = 24u << 20;
+    err("/^[a-z]+$/.test('abcdefgh'.repeat(75000));", "Error: out of memory");
+    /* the stack a deep match grew goes when the match is done: forty kept patterns, each matched
+     * once against a run that takes some 7 MB of stack, in a heap that holds three of them */
+    eq("const a = [], s = 'abcdefgh'.repeat(12500); let n = 0;"
+       "for (let i = 0; i < 40; i++) { const r = new RegExp('^[a-z]+$|' + i); if (r.test(s)) n++; a.push(r); }"
+       "n + '|' + a.length;",
+       "40|40");
+    run_heap_limit = 0;
+}
+
 int main(void) {
     test_literal_and_props();
     test_constructor();
@@ -378,6 +530,9 @@ int main(void) {
     test_step_budget();
     test_context_reuse();
     test_lifecycle();
+    test_duplicate_names();
+    test_sized_by_need();
+    test_deep_matches();
     if (checks_failed) {
         fprintf(stderr, "%d/%d regex checks FAILED\n", checks_failed, checks_run);
         return 1;

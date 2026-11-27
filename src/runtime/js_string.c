@@ -61,7 +61,9 @@ size_t js_string_length(JsValue str) {
     return js_is_string(str) ? js_value_string(str)->length : 0;
 }
 
-bool js_string_equals(JsValue a, JsValue b) {
+/* STOP: the operators' comparison, which gives up between pieces once the budget is spent
+ * (lamassu_internal.h) */
+static bool string_equals(JsValue a, JsValue b, bool stop) {
     if (!js_is_string(a) || !js_is_string(b))
         return false;
     JsString *x = js_value_string(a);
@@ -70,9 +72,44 @@ bool js_string_equals(JsValue a, JsValue b) {
         return true;
     if (x->hash != y->hash || x->length != y->length)
         return false;
-    if (x->length > 64) /* equal hashes and lengths: most likely equal, and the whole is compared */
-        js_work(x->length);
-    return memcmp(x->units, y->units, (size_t)x->length * sizeof(uint16_t)) == 0;
+    /* equal hashes and lengths: most likely equal, and the whole is compared */
+    const uint16_t *p = x->units, *q = y->units;
+    for (size_t left = x->length; left;) {
+        size_t k = left < 8 * JS_WORK_PIECE ? left : 8 * JS_WORK_PIECE;
+        if (x->length > 64) {
+            js_work(k);
+            if (stop && js_work_spent())
+                return false;
+        }
+        if (memcmp(p, q, k * sizeof(uint16_t)) != 0)
+            return false;
+        p += k;
+        q += k;
+        left -= k;
+    }
+    return true;
+}
+
+bool js_string_equals(JsValue a, JsValue b) {
+    return string_equals(a, b, false);
+}
+
+bool js_string_equals_op(JsValue a, JsValue b) {
+    return string_equals(a, b, true);
+}
+
+size_t js_units_common(const uint16_t *a, const uint16_t *b, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        size_t from = i, end = n - i > JS_WORK_PIECE ? i + JS_WORK_PIECE : n;
+        while (i < end && a[i] == b[i])
+            i++;
+        if (i > 64 && js_work_over((i - from) + (i - from) / 2)) /* a unit compared: about 0.45 ns */
+            break;
+        if (i < end)
+            break;
+    }
+    return i;
 }
 
 /* ---- atom table ---- */

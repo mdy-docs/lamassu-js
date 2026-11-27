@@ -422,7 +422,8 @@ JsObject *js_cell_props(JsContext *ctx, JsValue v, bool create);
 JsValue js_get_proto(JsContext *ctx, JsValue v);
 /* [[SetPrototypeOf]] of an object, function or promise V to PROTO (one of those, or null):
  * 0 done, 1 refused (V is sealed or frozen), 2 refused (PROTO's chain reaches V), 3 refused (V is
- * Object.prototype, whose prototype is fixed). */
+ * Object.prototype, whose prototype is fixed), 4 when the walk for a cycle spent the budget
+ * (nothing set; the fiber throws the budget's error). */
 int js_set_proto(JsContext *ctx, JsValue v, JsValue proto);
 /* The engine's accessor functions (js_builtins.c). js_accessor_call runs the one numbered ID
  * (a JsAccessorId) with RECV as its receiver and ARG as its argument (undefined for a getter):

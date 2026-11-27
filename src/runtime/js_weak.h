@@ -27,15 +27,20 @@ typedef struct JsWeakObj {
     /* WEAKMAP/WEAKSET: keys (values for a map), with a hash index. WEAKREF: its
      * target is `target`. FINREG: per registration, keys[i] the target,
      * values[i] the held value, tokens[i] the unregister token (undefined for none); pending
-     * holds the held values of targets that have died, waiting for the callback. */
+     * holds the held values of targets that have died, waiting for the callback: the ones from
+     * pending_head up to pending_count, in the order they died (below pending_head, those
+     * whose callback has been called: taking the first is then no work, where moving the rest
+     * down for each made the callbacks of n dead targets n * n / 2 moves). */
     JsValue *keys, *values, *tokens;
-    uint32_t count, cap;
+    uint32_t count;
+    uint32_t cap, vcap, tcap; /* room in keys, values, tokens: each grows by itself */
     int32_t *index;
     uint32_t index_cap;
     JsValue callback; /* FINREG: the cleanup callback */
     JsValue target;   /* WEAKREF: the target, undefined once collected */
     JsValue *pending, *pending_tokens;
-    uint32_t pending_count, pending_cap;
+    uint32_t pending_head, pending_count;
+    uint32_t pending_cap, pending_tcap; /* room in pending, in pending_tokens */
 } JsWeakObj;
 
 void   js_weak_mark(JsVm *vm, JsObject *o);     /* what it holds strongly */

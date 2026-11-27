@@ -17,26 +17,6 @@ static bool nthrow(JsContext *ctx, JsValue *r, const char *msg) {
 
 /* ---- storage ---- */
 
-static bool mapobj_reserve(JsVm *vm, JsMapObj *m, uint32_t want) {
-    if (want <= m->cap)
-        return true;
-    uint32_t ncap = m->cap ? m->cap * 2 : 8;
-    while (ncap < want)
-        ncap *= 2;
-    JsValue *nk = js_realloc_raw(vm, m->keys, (size_t)m->cap * sizeof(JsValue),
-                                 (size_t)ncap * sizeof(JsValue));
-    if (!nk)
-        return false;
-    m->keys = nk;
-    JsValue *nv = js_realloc_raw(vm, m->values, (size_t)m->cap * sizeof(JsValue),
-                                 (size_t)ncap * sizeof(JsValue));
-    if (!nv)
-        return false; /* m->keys already grown; harmless, freed at cell teardown */
-    m->values = nv;
-    m->cap = ncap;
-    return true;
-}
-
 static int64_t mapobj_find(const JsMapObj *m, JsValue key) {
     return js_valindex_find(m->index, m->index_cap, m->keys, key);
 }
@@ -51,36 +31,36 @@ static bool mapobj_set(JsVm *vm, JsMapObj *m, JsValue key, JsValue value) {
         m->values[(uint32_t)idx] = value;
         return true;
     }
-    if (!mapobj_reserve(vm, m, m->count + 1))
+    if (!js_valindex_reserve(vm, &m->keys, &m->cap, m->used + 1) ||
+        !js_valindex_reserve(vm, &m->values, &m->vcap, m->used + 1))
         return false;
-    m->keys[m->count] = key;
-    m->values[m->count] = value;
+    m->keys[m->used] = key;
+    m->values[m->used] = value;
+    m->used++;
     m->count++;
-    if (!js_valindex_add(vm, &m->index, &m->index_cap, m->keys, m->count, m->count - 1)) {
-        m->count--; /* roll back the append; index unchanged */
+    if (!js_valindex_add(vm, &m->index, &m->index_cap, m->keys, m->used, m->used - 1)) {
+        m->used--; /* roll back the append; index unchanged */
+        m->count--;
         return false;
     }
     return true;
 }
 
-/* Shifts later entries left to close the gap, preserving insertion order
- * (this is the O(n) storage's delete cost; sets/gets/has pay linear scan
- * instead). */
+/* The entry leaves the index and its position becomes a tombstone, so that the order and the
+ * iterators' positions stand; the tombstones go once they outnumber the entries. */
 static bool mapobj_delete(JsVm *vm, JsMapObj *m, JsValue key) {
+    js_work(256); /* as a set: hashing and probing */
     int64_t idx = mapobj_find(m, key);
     if (idx < 0)
         return false;
     uint32_t i = (uint32_t)idx;
-    for (uint32_t k = i; k + 1 < m->count; k++) {
-        m->keys[k] = m->keys[k + 1];
-        m->values[k] = m->values[k + 1];
-    }
+    js_valindex_remove(m->index, m->index_cap, m->keys, i);
+    m->keys[i] = js_gone();
+    m->values[i] = js_undefined();
     m->count--;
-    /* The shift renumbered every entry from i on, so the position index must
-     * be rebuilt against the new ordering, and the iterators past i move back. */
-    js_valindex_rebuild(m->index, m->index_cap, m->keys, m->count);
-    if (vm->live_iters)
-        js_iter_on_delete(vm, &m->obj, i);
+    if (js_valindex_sparse(m->count, m->used))
+        js_valindex_compact(vm, &m->iters, &m->keys, &m->cap, &m->values, &m->vcap, &m->used,
+                            &m->index, &m->index_cap);
     return true;
 }
 
@@ -97,9 +77,11 @@ static bool alloc_mapobj(JsContext *ctx, JsValue *out) {
     m->obj.proto = ctx->map_proto ? js_value_from_cell(&ctx->map_proto->gc) : js_undefined();
     m->keys = NULL;
     m->values = NULL;
-    m->count = m->cap = 0;
+    m->count = m->used = m->cap = m->vcap = 0;
     m->index = NULL;
     m->index_cap = 0;
+    m->iters.head = NULL;
+    m->iters.count = 0;
     *out = js_value_from_cell(c);
     return true;
 }
@@ -176,10 +158,15 @@ static bool map_clear(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
     JsMapObj *m;
     if (!this_map(ctx, tv, &m, r))
         return false;
-    m->count = 0;
-    js_valindex_rebuild(m->index, m->index_cap, m->keys, 0); /* empty the index */
-    if (ctx->vm->live_iters)
-        js_iter_on_clear(ctx->vm, &m->obj);
+    if (m->used) {
+        /* its iterators go back to the start: all of them or, where the budget cannot pay for
+         * the walk, nothing cleared */
+        if (m->iters.head && !js_work_ahead(js_valindex_iters_work(&m->iters)))
+            return nthrow(ctx, r, "out of memory");
+        m->count = m->used = 0;
+        js_valindex_clear(ctx->vm, &m->keys, &m->cap, &m->values, &m->vcap, &m->index, &m->index_cap);
+        js_iter_on_clear(&m->iters);
+    }
     *r = js_undefined();
     return true;
 }
@@ -249,8 +236,8 @@ static bool map_entries(JsContext *ctx, JsValue tv, const JsValue *args, int arg
 
 void js_mapobj_mark(JsVm *vm, JsObject *o) {
     JsMapObj *m = (JsMapObj *)o;
-    for (uint32_t i = 0; i < m->count; i++) {
-        js_gc_mark_value(vm, m->keys[i]);
+    for (uint32_t i = 0; i < m->used; i++) {
+        js_gc_mark_value(vm, m->keys[i]); /* a tombstone is no cell */
         js_gc_mark_value(vm, m->values[i]);
     }
 }
@@ -258,7 +245,7 @@ void js_mapobj_mark(JsVm *vm, JsObject *o) {
 size_t js_mapobj_release(JsVm *vm, JsObject *o) {
     JsMapObj *m = (JsMapObj *)o;
     js_realloc_raw(vm, m->keys, (size_t)m->cap * sizeof(JsValue), 0);
-    js_realloc_raw(vm, m->values, (size_t)m->cap * sizeof(JsValue), 0);
+    js_realloc_raw(vm, m->values, (size_t)m->vcap * sizeof(JsValue), 0);
     js_realloc_raw(vm, m->index, (size_t)m->index_cap * sizeof(int32_t), 0);
     return sizeof(JsMapObj);
 }
@@ -319,7 +306,7 @@ static bool group_add_key(JsContext *ctx, JsValue groups, JsValue key, JsValue v
         js_gc_unprotect(ctx->vm, &value);
         if (!a || !mapobj_set(ctx->vm, m, key, js_value_from_cell(&a->gc)))
             return false;
-        idx = (int64_t)m->count - 1;
+        idx = (int64_t)m->used - 1;
     }
     return js_array_append(ctx->vm, js_value_object(m->values[(uint32_t)idx]), value);
 }

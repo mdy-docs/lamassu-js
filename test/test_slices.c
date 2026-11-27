@@ -325,6 +325,25 @@ static void cost_is_each_contexts_own(void) {
         fprintf(stderr, "FAIL: the call cost its caller %" PRIu64 " units, and %" PRIu64 " after the caller's work\n",
                 call_lean, call_busy);
     }
+    /* What it takes to enter the function is the callee's too: the fiber is set up after the
+     * count has become the other context's, not before, on the caller's. The first call there
+     * allocates the fiber, some hundreds of units, and the context keeps it: the second, of a
+     * function of three instructions, costs the other context those and the entry, and the
+     * caller only the instructions that call the native, both times. */
+    uint64_t none[2], once[2], twice[2];
+    two_contexts("const f = () => 0;", none);
+    two_contexts("const f = () => 0;\nother(f);", once);
+    two_contexts("const f = () => 0;\nother(f); other(f);", twice);
+    const uint64_t enter = JS_WORK_ENTER / JS_WORK_PER_FUEL;
+    checks_run++;
+    if (once[0] < enter + 100 || twice[0] < enter + 1 || twice[0] > enter + 8 || once[1] <= none[1] ||
+        once[1] - none[1] > 8 || twice[1] - once[1] != once[1] - none[1]) {
+        checks_failed++;
+        fprintf(stderr,
+                "FAIL: an empty function cost the other context %" PRIu64 " units, then %" PRIu64
+                ", and its caller %" PRIu64 ", then %" PRIu64 "\n",
+                once[0], twice[0], once[1] - none[1], twice[1] - once[1]);
+    }
 }
 
 int main(void) {

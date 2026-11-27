@@ -206,9 +206,33 @@ static bool oom(JsContext *ctx, JsValue *result) {
 }
 
 /* The work (lamassu_internal.h) of the loops over a real array's elements that allocate nothing,
- * in bytes' worth per element: a strict comparison (about 6.6 ns) and a move (about 1 ns) */
-#define WORK_ELEM_CMP 21u
-#define WORK_ELEM_MOVE 4u
+ * in bytes' worth per element: a strict comparison (about 3 ns), a move among its neighbours
+ * (shift, reverse: about 0.6 ns), a store (fill: about 1 ns) and a copy from one index to
+ * another, an element at a time (splice, copyWithin: about 3 ns); and what join counts an
+ * element, whatever it is */
+#define WORK_ELEM_CMP 10u
+#define WORK_ELEM_MOVE 2u
+#define WORK_ELEM_STORE 4u
+#define WORK_ELEM_COPY 8u
+#define WORK_JOIN_ELEM 16u
+
+/* One more step, of PER bytes' worth, of a native's scan that allocates nothing; the steps not
+ * yet counted are in N, which SCAN_END counts. A budget the scan spends ends the native there
+ * (lamassu_internal.h: js_work_step), with nothing changed. */
+#define SCAN_STEP(n, per)                \
+    do {                                 \
+        if (js_work_step(&(n), (per)))   \
+            return oom(ctx, r);          \
+    } while (0)
+#define SCAN_END(n, per) js_work((uint64_t)(n) * (per))
+
+/* Work that moves what it works on and so is done whole or not at all (lamassu_internal.h:
+ * js_work_ahead): counted first, and the native ends where the budget cannot pay for it */
+#define WORK_AHEAD(bytes)                \
+    do {                                 \
+        if (!js_work_ahead(bytes))       \
+            return oom(ctx, r);          \
+    } while (0)
 
 /* Why a StrBuf's text never became a string: the length limit (V8's RangeError), else what a
  * conversion threw or out of memory. For a result sb_finish left undefined. */
@@ -232,9 +256,9 @@ static JsString *arg_string(JsContext *ctx, JsValue v) {
 
 /* substring search: returns index in hay of first needle at/after `from`, or -1 */
 /* A search compares a unit at a time, up to the needle's length at every start (haystack times
- * needle at worst): each comparison is charged, about 0.4 ns, a batch at a time, which also polls
- * the interrupt. */
-#define SEARCH_PER_FUEL 6u
+ * needle at worst): each comparison is charged, about 1 ns with the loop around it, a batch at a
+ * time, which also polls the interrupt. */
+#define SEARCH_PER_FUEL 3u
 #define SEARCH_BATCH (1u << 16)
 
 /* Charges STEPS comparisons once they reach a batch (or at once when FLUSH and worth a unit) */
@@ -669,9 +693,10 @@ static bool sm_startsWith(JsContext *ctx, JsValue tv, const JsValue *args, int a
     if (argc > 1)
         TO_NUM(fromd, ARG(1));
     uint32_t from = clamp_index(fromd, s->length);
-    bool ok = from + n->length <= s->length;
-    for (uint32_t j = 0; ok && j < n->length; j++)
-        ok = s->units[from + j] == n->units[j];
+    bool ok = from + n->length <= s->length &&
+              js_units_common(s->units + from, n->units, n->length) == n->length;
+    if (js_work_spent())
+        return oom(ctx, r);
     *r = js_bool(ok);
     return true;
 }
@@ -693,9 +718,10 @@ static bool sm_endsWith(JsContext *ctx, JsValue tv, const JsValue *args, int arg
         TO_NUM(ed, ARG(1));
         end = clamp_index(ed, s->length);
     }
-    bool ok = n->length <= end;
-    for (uint32_t j = 0; ok && j < n->length; j++)
-        ok = s->units[end - n->length + j] == n->units[j];
+    bool ok = n->length <= end &&
+              js_units_common(s->units + (end - n->length), n->units, n->length) == n->length;
+    if (js_work_spent())
+        return oom(ctx, r);
     *r = js_bool(ok);
     return true;
 }
@@ -822,7 +848,7 @@ static bool str_case_convert(JsContext *ctx, JsValue tv, JsValue *r, bool to_upp
     js_work((uint64_t)s->length * 128); /* a unit's mapping: about 40 ns (lamassu_internal.h) */
     StrBuf sb;
     sb_init(&sb, ctx->vm);
-    for (uint32_t i = 0; i < s->length;) {
+    for (uint32_t i = 0; i < s->length && !sb.oom;) {
         uint32_t width = 1;
         uint32_t cp = str_codepoint_at(s, i, &width);
         bool final_sigma = !to_upper && cp == 0x03A3 && final_sigma_at(s, i, width);
@@ -858,13 +884,18 @@ static bool sm_trim_impl(JsContext *ctx, JsValue tv, JsValue *r, bool start, boo
     JsString *s;
     if (!str_this(ctx, tv, &s, r))
         return false;
-    uint32_t a = 0, b = s->length;
+    uint32_t a = 0, b = s->length, n = 0;
     if (start)
-        while (a < b && is_ws(s->units[a]))
+        while (a < b && is_ws(s->units[a])) {
             a++;
+            SCAN_STEP(n, JS_WORK_UNIT);
+        }
     if (end)
-        while (b > a && is_ws(s->units[b - 1]))
+        while (b > a && is_ws(s->units[b - 1])) {
             b--;
+            SCAN_STEP(n, JS_WORK_UNIT);
+        }
+    SCAN_END(n, JS_WORK_UNIT);
     return make_substr(ctx, s, a, b, r);
 }
 
@@ -896,11 +927,15 @@ static bool sm_isWellFormed(JsContext *ctx, JsValue tv, const JsValue *args, int
     if (!str_this(ctx, tv, &s, r))
         return false;
     *r = js_bool(true);
-    for (uint32_t i = 0; i < s->length; i++)
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < s->length; i++) {
         if (lone_surrogate(s, i)) {
             *r = js_bool(false);
             break;
         }
+        SCAN_STEP(n, JS_WORK_UNIT);
+    }
+    SCAN_END(n, JS_WORK_UNIT);
     return true;
 }
 
@@ -910,9 +945,12 @@ static bool sm_toWellFormed(JsContext *ctx, JsValue tv, const JsValue *args, int
     JsString *s;
     if (!str_this(ctx, tv, &s, r))
         return false;
-    uint32_t i = 0;
-    while (i < s->length && !lone_surrogate(s, i))
+    uint32_t i = 0, n = 0;
+    while (i < s->length && !lone_surrogate(s, i)) {
         i++;
+        SCAN_STEP(n, JS_WORK_UNIT);
+    }
+    SCAN_END(n, JS_WORK_UNIT);
     if (i == s->length) {
         *r = js_value_from_cell(&s->gc);
         return true;
@@ -920,7 +958,7 @@ static bool sm_toWellFormed(JsContext *ctx, JsValue tv, const JsValue *args, int
     StrBuf sb;
     sb_init(&sb, ctx->vm);
     sb_units(&sb, s->units, i);
-    for (; i < s->length; i++)
+    for (; i < s->length && !sb.oom; i++)
         sb_unit(&sb, lone_surrogate(s, i) ? 0xFFFD : s->units[i]);
     *r = sb_finish(&sb);
     return js_is_undefined(*r) ? sb_fail(ctx, &sb, r) : true;
@@ -973,7 +1011,7 @@ static bool create_html(JsContext *ctx, JsValue tv, JsValue *r, const char *tag,
             sb_unit(&sb, (uint16_t)*c);
         sb_unit(&sb, '=');
         sb_unit(&sb, '"');
-        for (uint32_t i = 0; i < v->length; i++) {
+        for (uint32_t i = 0; i < v->length && !sb.oom; i++) {
             if (v->units[i] == '"') {
                 for (const char *c = "&quot;"; *c; c++)
                     sb_unit(&sb, (uint16_t)*c);
@@ -1034,7 +1072,7 @@ static bool sm_repeat(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
         return native_throw(ctx, r, JS_STRING_LENGTH_ERROR);
     StrBuf sb;
     sb_init(&sb, ctx->vm);
-    for (uint32_t i = 0; i < n; i++)
+    for (uint32_t i = 0; i < n && !sb.oom; i++)
         sb_units(&sb, s->units, s->length);
     *r = sb_finish(&sb);
     return js_is_undefined(*r) ? sb_fail(ctx, &sb, r) : true;
@@ -1076,7 +1114,7 @@ static bool sm_pad(JsContext *ctx, JsValue tv, const JsValue *args, int argc, Js
     sb_init(&sb, ctx->vm);
     if (!start)
         sb_units(&sb, s->units, s->length);
-    for (uint32_t i = 0; i < need; i++)
+    for (uint32_t i = 0; i < need && !sb.oom; i++)
         sb_unit(&sb, pu[i % pn]);
     if (start)
         sb_units(&sb, s->units, s->length);
@@ -1178,6 +1216,12 @@ static bool sm_replace_impl(JsContext *ctx, JsValue tv, const JsValue *args, int
         }
         if (f < 0)
             break;
+        /* a match: about 15 ns past the search and the units copied, and with '' in place of
+         * matches that touch nothing is copied or allocated */
+        if (js_work_over(48)) {
+            ok = false;
+            break;
+        }
         uint32_t at = (uint32_t)f;
         sb_units(&sb, s->units + cursor, at - cursor);
         if (is_fn) {
@@ -1554,9 +1598,9 @@ static bool am_shift(JsContext *ctx, JsValue tv, const JsValue *args, int argc, 
         return true;
     }
     JsValue first = a->elems[0];
+    WORK_AHEAD((uint64_t)a->elem_count * WORK_ELEM_MOVE);
     for (uint32_t i = 1; i < a->elem_count; i++)
         a->elems[i - 1] = a->elems[i];
-    js_work((uint64_t)a->elem_count * WORK_ELEM_MOVE);
     a->elem_count--;
     *r = first;
     return true;
@@ -1568,14 +1612,16 @@ static bool am_unshift(JsContext *ctx, JsValue tv, const JsValue *args, int argc
     JsObject *a = js_value_object(tv);
     if (!array_mut_ok(ctx, a, r, MUT_ADD))
         return false;
+    uint32_t n = (uint32_t)argc, was = a->elem_count;
+    WORK_AHEAD(((uint64_t)was + n) * WORK_ELEM_MOVE);
     for (int i = 0; i < argc; i++) {
-        if (!js_array_append(ctx->vm, a, js_undefined())) /* grow */
+        if (!js_array_append(ctx->vm, a, js_undefined())) { /* grow */
+            a->elem_count = was; /* all of them or none */
             return oom(ctx, r);
+        }
     }
-    uint32_t n = (uint32_t)argc;
     for (uint32_t i = a->elem_count; i-- > n;)
         a->elems[i] = a->elems[i - n];
-    js_work((uint64_t)a->elem_count * WORK_ELEM_MOVE);
     for (int i = 0; i < argc; i++)
         a->elems[i] = args[i];
     *r = js_number(a->elem_count);
@@ -1606,11 +1652,13 @@ static bool am_indexOf(JsContext *ctx, JsValue tv, const JsValue *args, int argc
     double fd = 0;
     if (argc > 1)
         TO_NUM(fd, ARG(1));
-    uint32_t from = clamp_index(fd, len), i = from;
-    for (; i < len && i < a->elem_count; i++)
+    uint32_t i = clamp_index(fd, len), n = 0;
+    for (; i < len && i < a->elem_count; i++) {
         if (js_strict_equals(a->elems[i], ARG(0)))
             break;
-    js_work((uint64_t)(i - from) * WORK_ELEM_CMP);
+        SCAN_STEP(n, WORK_ELEM_CMP);
+    }
+    SCAN_END(n, WORK_ELEM_CMP);
     *r = js_number(i < len && i < a->elem_count ? (double)i : -1);
     return true;
 }
@@ -1628,16 +1676,17 @@ static bool am_lastIndexOf(JsContext *ctx, JsValue tv, const JsValue *args, int 
         TO_NUM(n, ARG(1));
         n = to_int(n);
     }
-    double k = n >= 0 ? (n < (double)len - 1 ? n : (double)len - 1) : (double)len + n, k0 = k;
+    double k = n >= 0 ? (n < (double)len - 1 ? n : (double)len - 1) : (double)len + n;
+    uint32_t steps = 0;
     for (; k >= 0; k--) {
         uint32_t i = (uint32_t)k;
         if (i < a->elem_count && js_strict_equals(a->elems[i], ARG(0))) {
             *r = js_number(i);
             break;
         }
+        SCAN_STEP(steps, WORK_ELEM_CMP);
     }
-    if (k0 > k)
-        js_work((uint64_t)(k0 - k) * WORK_ELEM_CMP);
+    SCAN_END(steps, WORK_ELEM_CMP);
     return true;
 }
 
@@ -1662,14 +1711,15 @@ static bool am_includes(JsContext *ctx, JsValue tv, const JsValue *args, int arg
     double fd = 0;
     if (argc > 1)
         TO_NUM(fd, ARG(1));
-    uint32_t from = clamp_index(fd, len), i = from;
+    uint32_t i = clamp_index(fd, len), n = 0;
     for (; i < len; i++) {
         if (same_value_zero(i < a->elem_count ? a->elems[i] : js_undefined(), ARG(0))) {
             *r = js_bool(true);
             break;
         }
+        SCAN_STEP(n, WORK_ELEM_CMP);
     }
-    js_work((uint64_t)(i - from) * WORK_ELEM_CMP);
+    SCAN_END(n, WORK_ELEM_CMP);
     return true;
 }
 
@@ -1741,7 +1791,14 @@ static bool am_join(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
         sep = arg_string(ctx, ARG(0));
         ok = sep != NULL;
     }
+    uint32_t n = 0;
     for (uint32_t i = 0; ok && !sb.oom && i < len; i++) {
+        /* an element: 3 to 7 ns past what its units cost to copy, and nothing at all is copied
+         * for an undefined one joined with '' */
+        if (js_work_step(&n, WORK_JOIN_ELEM)) {
+            ok = false;
+            break;
+        }
         if (i) {
             if (sep)
                 sb_units(&sb, sep->units, sep->length);
@@ -1759,6 +1816,7 @@ static bool am_join(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
         sb_units(&sb, es->units, es->length);
     }
     ctx->join_len--;
+    js_work((uint64_t)n * WORK_JOIN_ELEM);
     if (!ok) {
         sb_free(&sb);
         return oom(ctx, r);
@@ -1775,12 +1833,12 @@ static bool am_reverse(JsContext *ctx, JsValue tv, const JsValue *args, int argc
     if (!array_mut_ok(ctx, a, r, MUT_REORDER))
         return false;
     uint32_t n = a->elem_count;
+    WORK_AHEAD((uint64_t)n * WORK_ELEM_MOVE);
     for (uint32_t i = 0; i < n / 2; i++) {
         JsValue t = a->elems[i];
         a->elems[i] = a->elems[n - 1 - i];
         a->elems[n - 1 - i] = t;
     }
-    js_work((uint64_t)n * WORK_ELEM_MOVE);
     *r = tv;
     return true;
 }
@@ -1800,14 +1858,14 @@ static bool am_fill(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
     if (start < end && (a->obj_flags & JS_OBJ_FROZEN))
         return native_throw_fmt(ctx, r, "TypeError: Cannot assign to read only property '%v' of object '[object Array]'",
                                 js_number(start));
+    if (end > start)
+        WORK_AHEAD((uint64_t)(end - start) * WORK_ELEM_STORE);
     for (uint32_t i = start; i < end; i++) {
         if (i < a->elem_count)
             a->elems[i] = ARG(0);
         else if (!js_array_set_index(ctx->vm, a, i, ARG(0)))
             return oom(ctx, r);
     }
-    if (end > start)
-        js_work((uint64_t)(end - start) * WORK_ELEM_MOVE);
     *r = tv;
     return true;
 }
@@ -2933,6 +2991,9 @@ static bool am_splice(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
         uint32_t from = start + k;
         removed->elems[removed->elem_count++] = from < a->elem_count ? a->elems[from] : js_undefined();
     }
+    /* every element after the gap moves: all of them or none */
+    if (items != del && !js_work_ahead((uint64_t)(len - start) * WORK_ELEM_COPY))
+        return oom(ctx, r);
     JsValue removedv = js_value_from_cell(&removed->gc);
     js_gc_protect(ctx->vm, &removedv);
     bool ok = true;
@@ -2951,8 +3012,6 @@ static bool am_splice(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
     }
     for (uint32_t i = 0; ok && i < items; i++)
         ok = arr_put(ctx, a, start + i, args[2 + i], r);
-    if (items != del) /* every element after the gap moved */
-        js_work((uint64_t)(len - start) * WORK_ELEM_MOVE * 2);
     /* the length is set last; frozen, it is read-only even when unchanged */
     if (ok && (a->obj_flags & JS_OBJ_FROZEN))
         ok = native_throw(ctx, r, "TypeError: Cannot assign to read only property 'length' of object '[object Array]'");
@@ -2975,7 +3034,7 @@ static bool am_copyWithin(JsContext *ctx, JsValue tv, const JsValue *args, int a
     if (len - to < count)
         count = len - to;
     bool back = from < to && to < from + count;
-    js_work((uint64_t)count * WORK_ELEM_MOVE * 2);
+    WORK_AHEAD((uint64_t)count * WORK_ELEM_COPY);
     for (uint32_t i = 0; i < count; i++) {
         uint32_t f = back ? from + count - 1 - i : from + i, t = back ? to + count - 1 - i : to + i;
         bool ok = f < a->elem_count ? arr_put(ctx, a, t, a->elems[f], r) : arr_delete(ctx, a, t, r);
@@ -4450,6 +4509,28 @@ static bool nm_toPrecision(JsContext *ctx, JsValue tv, const JsValue *args, int 
     return ascii_result(ctx, buf, r);
 }
 
+/* The next double above X (finite, not negative). */
+static double double_next(double x) {
+    uint64_t bits;
+    memcpy(&bits, &x, sizeof bits);
+    bits++;
+    memcpy(&x, &bits, sizeof bits);
+    return x;
+}
+
+/* E where X (finite, not negative) is M * 2^E with M its 53-bit integer significand: above 0
+ * exactly when X is 2^53 or more, and its last bit stands for more than one. */
+static int double_exponent(double x) {
+    uint64_t bits;
+    memcpy(&bits, &x, sizeof bits);
+    int biased = (int)((bits >> 52) & 0x7FF);
+    return (biased ? biased : 1) - 0x3FF - 52;
+}
+
+/* A digit of a number in a radix other than ten: a remainder and a division in doubles, about
+ * 20 ns (lamassu_internal.h has the rate) */
+#define WORK_RADIX_DIGIT 64u
+
 static bool nm_toString(JsContext *ctx, JsValue tv, const JsValue *args, int argc, JsValue *r) {
     NUMBER_THIS("toString");
     double x = js_get_number(tv);
@@ -4470,42 +4551,79 @@ static bool nm_toString(JsContext *ctx, JsValue tv, const JsValue *args, int arg
         *r = js_value_from_cell(&s->gc);
         return true;
     }
-    static const char *digits = "0123456789abcdefghijklmnopqrstuvwxyz";
-    /* A finite double is < 2^1024, so its integer part is at most 1024 binary
-     * digits (radix 2 is the worst case); size the scratch/output for that plus
-     * a sign, '.', the ~20 fraction digits, and a NUL. */
-    char buf[1152];
-    int bi = 0;
+    /* V8's DoubleToRadixCString, step for step, so that every digit is V8's: the point is in the
+     * middle of the buffer, the integer part is written leftwards from it and the fraction
+     * rightwards. 1024 characters for the exponent and 52 for the mantissa either way (a radix
+     * of 2 is the worst case), the sign, the point and the terminator fit in 2200. */
+    static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    enum { RADIX_BUF = 2200 };
+    char buf[RADIX_BUF];
+    int icur = RADIX_BUF / 2, fcur = icur;
     bool neg = x < 0;
     if (neg)
         x = -x;
     double ip = __builtin_floor(x);
     double fp = x - ip;
-    char tmp[1088];
-    int ti = 0;
-    if (ip == 0)
-        tmp[ti++] = '0';
-    while (ip >= 1 && ti < (int)sizeof(tmp) - 1) {
-        double q = __builtin_floor(ip / radix);
-        int dig = (int)(ip - q * radix);
-        tmp[ti++] = digits[dig];
-        ip = q;
-    }
-    if (neg)
-        buf[bi++] = '-';
-    for (int i = 0; i < ti; i++)
-        buf[bi++] = tmp[ti - 1 - i];
-    if (fp > 0) {
-        buf[bi++] = '.';
-        for (int i = 0; i < 20 && fp > 0 && bi < (int)sizeof(buf) - 8; i++) {
-            fp *= radix;
-            int dig = (int)__builtin_floor(fp);
-            buf[bi++] = digits[dig];
+    /* Fraction digits only as far as the double tells them apart from its neighbours: half the
+     * distance to the next double up, and never under the smallest double. */
+    double delta = 0.5 * (double_next(x) - x);
+    if (delta < 4.9406564584124654e-324)
+        delta = 4.9406564584124654e-324;
+    if (fp >= delta) {
+        buf[fcur++] = '.';
+        do {
+            fp *= radix; /* up by one digit */
+            delta *= radix;
+            int dig = (int)fp; /* 0 <= fp < radix */
+            buf[fcur++] = digits[dig];
             fp -= dig;
-        }
+            /* round to even, and stop, where the next double's digits would be the same */
+            if (fp > 0.5 || (fp == 0.5 && (dig & 1))) {
+                if (fp + delta > 1) {
+                    for (;;) { /* the carry goes back through the digits written */
+                        fcur--;
+                        if (fcur == RADIX_BUF / 2) { /* the point: into the integer part */
+                            ip += 1;
+                            break;
+                        }
+                        char c = buf[fcur];
+                        int d = c > '9' ? c - 'a' + 10 : c - '0';
+                        if (d + 1 < radix) {
+                            buf[fcur++] = digits[d + 1];
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        } while (fp >= delta);
     }
-    buf[bi] = 0;
-    JsString *s = js_ascii_cell(ctx->vm, buf);
+    /* The integer part, by V8's steps so the digits are V8's: while the value divided by the
+     * radix is still 2^53 or more (a double exponent above zero) the place has no digit of its
+     * own and is written as a zero; after that each digit is the remainder, which fmod gives
+     * exactly and always inside the table. Between 2^53 and radix * 2^53 the subtraction can
+     * round, so those digits are the ones double arithmetic gives, as in V8, not the exact
+     * expansion. The old loop took `ip - floor(ip / radix) * radix` for a digit, which past 2^53
+     * is not one: it indexed outside the table. */
+    while (double_exponent(ip / radix) > 0) {
+        ip /= radix;
+        buf[--icur] = '0';
+    }
+    do {
+        double rem = js_fmod(ip, radix);
+        buf[--icur] = digits[(int)rem];
+        ip = (ip - rem) / radix;
+    } while (ip > 0);
+    if (neg)
+        buf[--icur] = '-';
+    /* Up to 1100 characters either side of the point (2^1023 in binary, the smallest double in
+     * binary): js_ascii_cell stops at 128, which is where this used to cut the string short. */
+    uint16_t units[RADIX_BUF];
+    size_t len = (size_t)(fcur - icur);
+    for (size_t i = 0; i < len; i++)
+        units[i] = (uint16_t)(unsigned char)buf[icur + (int)i];
+    js_work((uint64_t)len * WORK_RADIX_DIGIT);
+    JsString *s = js_string_cell_new(ctx->vm, units, len);
     if (!s)
         return oom(ctx, r);
     *r = js_value_from_cell(&s->gc);
@@ -4691,7 +4809,7 @@ static bool math_random(JsContext *ctx, JsValue tv, const JsValue *args, int arg
 
 static void json_quote(StrBuf *sb, const uint16_t *u, uint32_t n) {
     sb_unit(sb, '"');
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = 0; i < n && !sb->oom; i++) {
         uint16_t c = u[i];
         switch (c) {
         case '"': sb_ascii(sb, "\\\""); break;
@@ -5241,14 +5359,33 @@ static bool json_token(JsonP *p, uint32_t at) {
 static bool json_at(JsonP *p, const char *why, uint32_t at) { return json_fail(p, JE_AT, why, at); }
 static bool json_oom(JsonP *p) { return json_fail(p, JE_OOM, NULL, 0); }
 
+/* The text's blanks and digits are work (lamassu_internal.h), counted as they are passed; a
+ * budget they spend is the parse's failure (JE_OOM, the first failure being the one reported). */
 static void json_ws(JsonP *p) {
+    uint32_t n = 0;
     while (p->pos < p->len) {
         uint16_t c = p->u[p->pos];
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r')
             p->pos++;
         else
             break;
+        if (js_work_step(&n, JS_WORK_UNIT)) {
+            json_oom(p);
+            return;
+        }
     }
+    js_work((uint64_t)n * JS_WORK_UNIT);
+}
+
+static bool json_digits(JsonP *p) {
+    uint32_t n = 0;
+    while (p->pos < p->len && p->u[p->pos] >= '0' && p->u[p->pos] <= '9') {
+        p->pos++;
+        if (js_work_step(&n, JS_WORK_UNIT))
+            return json_oom(p);
+    }
+    js_work((uint64_t)n * JS_WORK_UNIT);
+    return true;
 }
 
 static bool json_value(JsonP *p, JsValue *out, JsValue *snap);
@@ -5312,16 +5449,15 @@ static bool json_number(JsonP *p, JsValue *out) {
         p->pos++; /* a leading zero stands alone — no further integer digits */
         if (JN_DIGIT(p->pos))
             return json_at(p, "Unexpected number", p->pos);
-    } else {
-        while (JN_DIGIT(p->pos))
-            p->pos++;
+    } else if (!json_digits(p)) {
+        return false;
     }
     if (p->pos < p->len && p->u[p->pos] == '.') {
         p->pos++;
         if (!JN_DIGIT(p->pos))
             return json_at(p, "Unterminated fractional number", p->pos);
-        while (JN_DIGIT(p->pos))
-            p->pos++;
+        if (!json_digits(p))
+            return false;
     }
     if (p->pos < p->len && (p->u[p->pos] == 'e' || p->u[p->pos] == 'E')) {
         p->pos++;
@@ -5329,19 +5465,19 @@ static bool json_number(JsonP *p, JsValue *out) {
             p->pos++;
         if (!JN_DIGIT(p->pos))
             return json_at(p, "Exponent part is missing a number", p->pos);
-        while (JN_DIGIT(p->pos))
-            p->pos++;
+        if (!json_digits(p))
+            return false;
     }
 #undef JN_DIGIT
     *out = js_number(js_units_to_number(p->u + start, p->pos - start));
-    return true;
+    return js_work_spent() ? json_oom(p) : true; /* no number where reading it spent the budget */
 }
 
 static bool json_string_raw(JsonP *p, JsString **out) {
     p->pos++; /* opening quote */
     StrBuf sb;
     sb_init(&sb, p->ctx->vm);
-    while (p->pos < p->len) {
+    while (p->pos < p->len && !sb.oom) {
         uint32_t at = p->pos;
         uint16_t c = p->u[p->pos++];
         if (c == '"') {
@@ -5400,8 +5536,9 @@ static bool json_string_raw(JsonP *p, JsString **out) {
             sb_unit(&sb, c);
         }
     }
+    bool refused = sb.oom;
     sb_free(&sb);
-    return json_at(p, "Unterminated string", p->len);
+    return refused ? json_oom(p) : json_at(p, "Unterminated string", p->len);
 }
 
 /* Depth-guarded entry: bounds recursion before descending into json_value_body,
@@ -6217,6 +6354,10 @@ static bool obj_assign(JsContext *ctx, JsValue tv, const JsValue *args, int argc
         }
         JsObject *ko = js_value_object(keys);
         for (uint32_t k = 0; ok && k < ko->elem_count; k++) {
+            if (js_work_over(JS_WORK_PROP)) {
+                ok = oom(ctx, r);
+                break;
+            }
             key = ko->elems[k];
             if (!js_get_own_property(ctx, src, key, &val)) { /* a namespace's uninitialized export throws */
                 ok = oom(ctx, r);
@@ -6573,12 +6714,15 @@ static bool objp_isPrototypeOf(JsContext *ctx, JsValue tv, const JsValue *args, 
         return true;
     if (js_is_undefined(tv) || js_is_null(tv))
         return native_throw(ctx, r, "TypeError: Cannot convert undefined or null to object");
+    uint32_t n = 0;
     for (JsValue p = js_get_proto(ctx, v); !js_is_undefined(p) && !js_is_null(p); p = js_get_proto(ctx, p)) {
         if (p.bits == tv.bits) {
             *r = js_bool(true);
             break;
         }
+        SCAN_STEP(n, JS_WORK_LINK);
     }
+    SCAN_END(n, JS_WORK_LINK);
     return true;
 }
 
@@ -6677,12 +6821,14 @@ static const char *exotic_proto_tag(const JsContext *ctx, const JsObject *o) {
 const char *js_to_string_tag(const JsContext *ctx, JsValue v) {
     if (js_is_object(v) || js_is_function(v) || js_is_promise(v)) {
         /* Get(O, @@toStringTag) first: it overrides the kind's own tag */
-        int depth = 0;
-        for (JsValue p = v; depth < 1000 && (js_is_object(p) || js_is_function(p) || js_is_promise(p));
-             p = js_get_proto((JsContext *)ctx, p), depth++) {
+        uint32_t depth = 0;
+        for (JsValue p = v; js_is_object(p) || js_is_function(p) || js_is_promise(p);
+             p = js_get_proto((JsContext *)ctx, p)) {
             const char *t = inherited_tag(ctx, p);
             if (t)
                 return t;
+            if (js_chain_step(&depth))
+                break;
         }
     }
     /* builtinTag (20.1.3.6): what is no array, function, error, boolean, number, string, date
@@ -6724,14 +6870,16 @@ const char *js_to_string_tag(const JsContext *ctx, JsValue v) {
  * class name of the object, which a Map, a Set and an Array, Map or Set Iterator keep whatever
  * they inherit from */
 const char *js_message_tag(const JsContext *ctx, JsValue v) {
-    int depth = 0;
-    for (JsValue p = v; depth < 1000 && (js_is_object(p) || js_is_function(p) || js_is_promise(p));
-         p = js_get_proto((JsContext *)ctx, p), depth++) {
+    uint32_t depth = 0;
+    for (JsValue p = v; js_is_object(p) || js_is_function(p) || js_is_promise(p);
+         p = js_get_proto((JsContext *)ctx, p)) {
         if (js_is_object(p) && js_value_object(p) == ctx->iterator_proto)
             break;
         const char *t = inherited_tag(ctx, p);
         if (t)
             return t;
+        if (js_chain_step(&depth))
+            break;
     }
     if (js_is_function(v))
         return "Function";
@@ -7129,6 +7277,7 @@ static bool set_proto_or_throw(JsContext *ctx, JsValue v, JsValue proto, JsValue
     case 0: return true;
     case 1: return native_throw_fmt(ctx, r, "TypeError: %v is not extensible", v);
     case 2: return native_throw(ctx, r, "TypeError: Cyclic __proto__ value");
+    case 4: return oom(ctx, r); /* the budget, spent by the walk */
     default:
         return native_throw(ctx, r, "TypeError: Immutable prototype object 'Object.prototype' cannot have their prototype set");
     }
@@ -7594,9 +7743,13 @@ static bool g_parseInt(JsContext *ctx, JsValue tv, const JsValue *args, int argc
         TO_NUM(rd, ARG(1));
         radix = (int)js_to_int32(rd);
     }
-    uint32_t i = 0;
-    while (i < s->length && is_ws(s->units[i]))
+    uint32_t i = 0, n = 0;
+    while (i < s->length && is_ws(s->units[i])) {
         i++;
+        SCAN_STEP(n, JS_WORK_UNIT);
+    }
+    SCAN_END(n, JS_WORK_UNIT);
+    n = 0;
     int sign = 1;
     if (i < s->length && (s->units[i] == '+' || s->units[i] == '-')) {
         if (s->units[i] == '-')
@@ -7625,7 +7778,9 @@ static bool g_parseInt(JsContext *ctx, JsValue tv, const JsValue *args, int argc
             break;
         val = val * radix + d;
         any = true;
+        SCAN_STEP(n, JS_WORK_DIGIT);
     }
+    SCAN_END(n, JS_WORK_DIGIT);
     *r = any ? js_number(sign * val) : js_number(__builtin_nan(""));
     return true;
 }
@@ -7660,7 +7815,7 @@ static bool uri_encode(JsContext *ctx, const JsValue *args, int argc, JsValue *r
     static const char hex[] = "0123456789ABCDEF";
     StrBuf sb;
     sb_init(&sb, ctx->vm);
-    for (uint32_t i = 0; i < s->length; i++) {
+    for (uint32_t i = 0; i < s->length && !sb.oom; i++) {
         uint16_t c = s->units[i];
         if (uri_in(c, URI_UNRESERVED) || (!component && uri_in(c, URI_RESERVED))) {
             sb_unit(&sb, c);
@@ -7723,7 +7878,7 @@ static bool uri_decode(JsContext *ctx, const JsValue *args, int argc, JsValue *r
         return oom(ctx, r);
     StrBuf sb;
     sb_init(&sb, ctx->vm);
-    for (uint32_t i = 0; i < s->length; i++) {
+    for (uint32_t i = 0; i < s->length && !sb.oom; i++) {
         uint16_t c = s->units[i];
         if (c != '%') {
             sb_unit(&sb, c);
@@ -7792,9 +7947,11 @@ static bool g_parseFloat(JsContext *ctx, JsValue tv, const JsValue *args, int ar
     JsString *s = arg_string(ctx, ARG(0));
     if (!s)
         return oom(ctx, r);
-    uint32_t i = 0;
-    while (i < s->length && is_ws(s->units[i]))
+    uint32_t i = 0, n = 0;
+    while (i < s->length && is_ws(s->units[i])) {
         i++;
+        SCAN_STEP(n, JS_WORK_UNIT);
+    }
     uint32_t start = i;
     if (i < s->length && (s->units[i] == '+' || s->units[i] == '-'))
         i++;
@@ -7811,6 +7968,7 @@ static bool g_parseFloat(JsContext *ctx, JsValue tv, const JsValue *args, int ar
     bool dot = false, exp = false, any = false;
     while (i < s->length) {
         uint16_t c = s->units[i];
+        SCAN_STEP(n, JS_WORK_UNIT);
         if (c >= '0' && c <= '9') {
             any = true;
             i++;
@@ -7834,12 +7992,13 @@ static bool g_parseFloat(JsContext *ctx, JsValue tv, const JsValue *args, int ar
             break;
         }
     }
+    SCAN_END(n, JS_WORK_UNIT);
     if (!any) {
         *r = js_number(__builtin_nan(""));
         return true;
     }
     *r = js_number(js_units_to_number(s->units + start, i - start));
-    return true;
+    return js_work_spent() ? oom(ctx, r) : true; /* no number where reading it spent the budget */
 }
 
 static bool g_isNaN(JsContext *ctx, JsValue tv, const JsValue *args, int argc, JsValue *r) {
@@ -7975,7 +8134,7 @@ static bool g_escape(JsContext *ctx, JsValue tv, const JsValue *args, int argc, 
     static const char hex[] = "0123456789ABCDEF";
     StrBuf sb;
     sb_init(&sb, ctx->vm);
-    for (uint32_t i = 0; i < s->length; i++) {
+    for (uint32_t i = 0; i < s->length && !sb.oom; i++) {
         uint16_t c = s->units[i];
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
             (c < 128 && strchr("@*_+-./", c))) {
@@ -8006,7 +8165,7 @@ static bool g_unescape(JsContext *ctx, JsValue tv, const JsValue *args, int argc
         return oom(ctx, r);
     StrBuf sb;
     sb_init(&sb, ctx->vm);
-    for (uint32_t i = 0; i < s->length; i++) {
+    for (uint32_t i = 0; i < s->length && !sb.oom; i++) {
         uint16_t c = s->units[i];
         if (c == '%' && i + 5 < s->length && s->units[i + 1] == 'u' && hexval(s->units[i + 2]) >= 0 &&
             hexval(s->units[i + 3]) >= 0 && hexval(s->units[i + 4]) >= 0 && hexval(s->units[i + 5]) >= 0) {

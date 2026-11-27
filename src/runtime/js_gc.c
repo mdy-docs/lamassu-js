@@ -526,12 +526,14 @@ JsGcCell *js_gc_new_cell_quiet(JsVm *vm, JsGcKind kind, size_t size) {
  * The safe point: the one place a collection starts from, when it is time for one and when the
  * heap limit refuses the cell (js_realloc_raw enforces the limit, for cells and bulk buffers
  * alike, and does not collect to make room: its callers are not all at a safe point, this one
- * is).
+ * is). A cell the budget refuses (JsContext.work_spent) is not what a collection makes room for:
+ * the refusal is there to stop the native at once, and a collection of everything the script
+ * holds, on a budget that is spent, was most of the time a spent call took to come back.
  */
 JsGcCell *js_gc_new_cell(JsVm *vm, JsGcKind kind, size_t size) {
     js_gc_maybe(vm);
     JsGcCell *c = js_gc_new_cell_quiet(vm, kind, size);
-    if (!c) {
+    if (!c && !js_work_spent()) {
         js_gc_collect(vm);
         c = js_gc_new_cell_quiet(vm, kind, size);
     }

@@ -9,9 +9,15 @@
  * (`for (…) m.set(i, i)`) is O(n) rather than O(n^2).
  *
  * The index stores positions, never pointers, so growing the ordered arrays
- * (a realloc that keeps positions) leaves it valid. A delete shifts the
- * ordered arrays to preserve insertion order and therefore rebuilds the index
- * (O(n) per delete — the same tradeoff the ordered storage already makes).
+ * (a realloc that keeps positions) leaves it valid.
+ *
+ * A delete is O(1) as well. The index gives the entry up (js_valindex_remove,
+ * which closes the gap in its probe run), and in a Map or a Set the ordered
+ * arrays keep the position as a tombstone (JS_SPECIAL_GONE) so that insertion
+ * order and every iterator's position stand; the tombstones are squeezed out,
+ * and the storage shrunk, once they outnumber the live entries, which costs
+ * each delete a constant on average. The weak collections have no order to
+ * keep: they move their last entry into the gap (js_valindex_move).
  *
  * Key equality is SameValueZero and the hash matches it: NaN hashes to one
  * value (all NaNs are equal), -0 and +0 hash alike (they are equal), strings
@@ -47,6 +53,16 @@ static inline JsValue js_normalize_map_key(JsValue k) {
     if (js_is_number(k) && js_get_number(k) == 0.0)
         return js_number(0.0); /* collapse -0 to +0 */
     return k;
+}
+
+/* What a deleted entry leaves at its position in a Map's keys or a Set's items until the next
+ * compaction: internal, never a key and never handed to a script. It holds no pointer. */
+#define JS_SPECIAL_GONE (JS_TAG_SPECIAL | 5)
+static inline bool js_is_gone(JsValue v) { return v.bits == JS_SPECIAL_GONE; }
+static inline JsValue js_gone(void) {
+    JsValue v;
+    v.bits = JS_SPECIAL_GONE;
+    return v;
 }
 
 static inline uint32_t js_value_hash(JsValue v) {
@@ -96,28 +112,73 @@ static inline void js_valindex_put(int32_t *index, uint32_t index_cap,
     index[i] = (int32_t)pos;
 }
 
-/* Clears the index and reinserts keys[0..count). Used after a delete shifts
- * positions, and by js_valindex_add when it grows. */
+/* The slot that holds POS (keys[POS] is still the key it was indexed under). */
+static inline uint32_t js_valindex_slot(const int32_t *index, uint32_t index_cap,
+                                        const JsValue *keys, uint32_t pos) {
+    uint32_t mask = index_cap - 1;
+    uint32_t i = js_value_hash(keys[pos]) & mask;
+    while (index[i] != (int32_t)pos)
+        i = (i + 1) & mask;
+    return i;
+}
+
+/* Takes POS out of the index, before keys[POS] is overwritten. The entries that follow it in its
+ * probe run move back over the gap wherever their own hash allows (deletion by backward shift),
+ * so a run never holds a hole and js_valindex_find's stop at the first empty slot stays right.
+ * The cost is the length of the run, as a lookup's is. */
+static inline void js_valindex_remove(int32_t *index, uint32_t index_cap, const JsValue *keys,
+                                      uint32_t pos) {
+    uint32_t mask = index_cap - 1;
+    uint32_t i = js_valindex_slot(index, index_cap, keys, pos);
+    for (;;) {
+        index[i] = -1;
+        uint32_t j = i;
+        for (;;) {
+            j = (j + 1) & mask;
+            if (index[j] < 0)
+                return;
+            uint32_t k = js_value_hash(keys[(uint32_t)index[j]]) & mask;
+            /* an entry whose home K lies in (i, j] cyclically is reachable where it is */
+            if (i <= j ? (i < k && k <= j) : (i < k || k <= j))
+                continue;
+            break;
+        }
+        index[i] = index[j];
+        i = j;
+    }
+}
+
+/* The entry at FROM is about to be moved to position TO (whose own entry is already out of the
+ * index): the slot that named FROM names TO. */
+static inline void js_valindex_move(int32_t *index, uint32_t index_cap, const JsValue *keys,
+                                    uint32_t from, uint32_t to) {
+    index[js_valindex_slot(index, index_cap, keys, from)] = (int32_t)to;
+}
+
+/* Clears the index and reinserts the live entries of keys[0..used). Used by js_valindex_add when
+ * it grows, by a compaction, and by a collection's prune of a weak table. */
 static inline void js_valindex_rebuild(int32_t *index, uint32_t index_cap,
-                                       const JsValue *keys, uint32_t count) {
+                                       const JsValue *keys, uint32_t used) {
     if (!index_cap)
         return;
     memset(index, 0xFF, (size_t)index_cap * sizeof(int32_t)); /* all -1 */
-    for (uint32_t p = 0; p < count; p++)
-        js_valindex_put(index, index_cap, keys, p);
+    for (uint32_t p = 0; p < used; p++)
+        if (!js_is_gone(keys[p]))
+            js_valindex_put(index, index_cap, keys, p);
 }
 
 /*
- * Records keys[newpos] in the index, where `count` is the new live entry count
- * (keys[newpos] is the entry just appended, so newpos == count - 1). Grows and
- * rehashes when the table would pass a 75% load factor; otherwise a single
- * O(1) insert. Returns false only on allocation failure.
+ * Records keys[newpos] in the index: the entry just appended, the last of keys[0..used). Grows
+ * and rehashes when the positions would pass a 75% load factor; otherwise a single O(1) insert.
+ * The table is sized by positions, tombstones included, though it holds the live entries only:
+ * that keeps a slot for every position, which a compaction uses, and the load below 75%.
+ * Returns false only on allocation failure.
  */
 static inline bool js_valindex_add(JsVm *vm, int32_t **index, uint32_t *index_cap,
-                                   const JsValue *keys, uint32_t count, uint32_t newpos) {
-    if (!*index || count > *index_cap - *index_cap / 4) {
+                                   const JsValue *keys, uint32_t used, uint32_t newpos) {
+    if (!*index || used > *index_cap - *index_cap / 4) {
         uint32_t ncap = *index_cap ? *index_cap : 8;
-        while (count > ncap - ncap / 4)
+        while (used > ncap - ncap / 4)
             ncap *= 2;
         int32_t *ni = js_realloc_raw(vm, *index, (size_t)*index_cap * sizeof(int32_t),
                                      (size_t)ncap * sizeof(int32_t));
@@ -125,11 +186,132 @@ static inline bool js_valindex_add(JsVm *vm, int32_t **index, uint32_t *index_ca
             return false;
         *index = ni;
         *index_cap = ncap;
-        js_valindex_rebuild(ni, ncap, keys, count); /* inserts newpos too */
+        js_valindex_rebuild(ni, ncap, keys, used); /* inserts newpos too */
         return true;
     }
     js_valindex_put(*index, *index_cap, keys, newpos);
     return true;
+}
+
+/* A collection's iterators follow a compaction (js_iter.c): MOVED[p] is where position p went,
+ * for p below USED, and COUNT is where the end went. */
+void js_iter_on_compact(const JsIterList *iters, const int32_t *moved, uint32_t used, uint32_t count);
+
+/* The work (lamassu_internal.h) of moving the positions of ITERS, a walk of the list: about 5 ns
+ * an iterator */
+static inline uint64_t js_valindex_iters_work(const JsIterList *iters) {
+    return (uint64_t)iters->count * 16;
+}
+
+/* More tombstones than live entries, and enough of them to be worth a pass: time to compact. A
+ * delete that leaves this true calls js_valindex_compact, which is then paid for by the deletes
+ * that made the tombstones: a constant each. */
+static inline bool js_valindex_sparse(uint32_t count, uint32_t used) {
+    return used - count > count && used - count >= 8;
+}
+
+/* Room for WANT values in *A, which has room for *CAP: doubled until it does. Each array of a
+ * collection records its own capacity, since one can grow where the next is refused, and a block
+ * is given back by the size it was last given (the pool takes that size at its word). */
+static inline bool js_valindex_reserve(JsVm *vm, JsValue **a, uint32_t *cap, uint32_t want) {
+    if (want <= *cap)
+        return true;
+    uint32_t ncap = *cap ? *cap * 2 : 8;
+    while (ncap < want)
+        ncap *= 2;
+    JsValue *na = js_realloc_raw(vm, *a, (size_t)*cap * sizeof(JsValue), (size_t)ncap * sizeof(JsValue));
+    if (!na)
+        return false;
+    *a = na;
+    *cap = ncap;
+    return true;
+}
+
+/* *A, holding COUNT values, halved while less than a quarter of it is used. A refusal (a block
+ * moving into the pool can be refused) leaves the larger block, which is as good. */
+static inline void js_valindex_shrink(JsVm *vm, JsValue **a, uint32_t *cap, uint32_t count) {
+    uint32_t ncap = *cap;
+    while (ncap > 8 && count <= ncap / 4)
+        ncap /= 2;
+    if (ncap == *cap)
+        return;
+    JsValue *na = js_realloc_raw(vm, *a, (size_t)*cap * sizeof(JsValue), (size_t)ncap * sizeof(JsValue));
+    if (na) {
+        *a = na;
+        *cap = ncap;
+    }
+}
+
+/*
+ * Squeezes the tombstones out of (*keys)[0..*used) (and out of VALUES, where the collection has
+ * them), keeping the order, and moves ITERS, the collection's iterators, to where their
+ * positions went. It is a pass over the whole collection and over its iterators, so it is done
+ * whole or not at all (lamassu_internal.h: js_work_ahead): where the budget cannot pay for it
+ * the tombstones stay, which costs nothing but their room, until a delete finds that it can. Storage
+ * that is now less than a quarter used is halved until it is not, so that a collection that was
+ * once large does not go on costing its largest size to rebuild or to clear. The index is sized
+ * by positions, not by live entries (js_valindex_add), so it has a slot for every position: it
+ * serves as the table of moves before it is rebuilt.
+ */
+static inline void js_valindex_compact(JsVm *vm, const JsIterList *iters, JsValue **keys, uint32_t *kcap,
+                                       JsValue **values, uint32_t *vcap, uint32_t *used,
+                                       int32_t **index, uint32_t *index_cap) {
+    JsValue *k = *keys, *v = values ? *values : NULL;
+    int32_t *moved = *index;
+    uint32_t n = *used, q = 0;
+    /* the pass and the index's rebuild, and the iterators */
+    if (!js_work_ahead((uint64_t)n * 24 + js_valindex_iters_work(iters)))
+        return;
+    for (uint32_t p = 0; p < n; p++) {
+        moved[p] = (int32_t)q;
+        if (js_is_gone(k[p]))
+            continue;
+        if (q != p) {
+            k[q] = k[p];
+            if (v)
+                v[q] = v[p];
+        }
+        q++;
+    }
+    if (iters->head)
+        js_iter_on_compact(iters, moved, n, q);
+    *used = q;
+    js_valindex_shrink(vm, keys, kcap, q);
+    if (values)
+        js_valindex_shrink(vm, values, vcap, q);
+    uint32_t nicap = *index_cap;
+    while (nicap > 8 && q <= nicap / 4)
+        nicap /= 2;
+    if (nicap != *index_cap) {
+        int32_t *ni = js_realloc_raw(vm, *index, (size_t)*index_cap * sizeof(int32_t),
+                                     (size_t)nicap * sizeof(int32_t));
+        if (ni) {
+            *index = ni;
+            *index_cap = nicap;
+        }
+    }
+    js_valindex_rebuild(*index, *index_cap, *keys, q);
+}
+
+/* An emptied collection's storage: given back when it is large (emptying the index is otherwise
+ * a pass over it at every clear, whatever the collection holds by then), kept when small. */
+static inline void js_valindex_clear(JsVm *vm, JsValue **keys, uint32_t *kcap, JsValue **values,
+                                     uint32_t *vcap, int32_t **index, uint32_t *index_cap) {
+    if (*index_cap <= 64) {
+        js_valindex_rebuild(*index, *index_cap, *keys, 0);
+        return;
+    }
+    js_realloc_raw(vm, *keys, (size_t)*kcap * sizeof(JsValue), 0);
+    *keys = NULL;
+    *kcap = 0;
+    if (values) {
+        js_realloc_raw(vm, *values, (size_t)*vcap * sizeof(JsValue), 0);
+        *values = NULL;
+        *vcap = 0;
+    }
+    js_realloc_raw(vm, *index, (size_t)*index_cap * sizeof(int32_t), 0);
+    *index = NULL;
+    *index_cap = 0;
 }
 
 #endif /* JS_VALINDEX_H */

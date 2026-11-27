@@ -37,7 +37,7 @@ static bool chain_find_from(JsContext *ctx, JsValue start, const char *k, JsValu
     js_gc_protect(ctx->vm, &kv); /* an atom is held weakly, and a function's own property may be
                                   * made as it is read */
     bool ok = true;
-    for (int depth = 0; depth < 10000; depth++) {
+    for (uint32_t depth = 0, held = 0; ok;) {
         if (js_is_object(p)) {
             JsObject *cur = js_value_object(p);
             JsValue v = js_map_get(&cur->props, ik, found);
@@ -48,6 +48,7 @@ static bool chain_find_from(JsContext *ctx, JsValue start, const char *k, JsValu
             if (*found || v.bits == JS_SPECIAL_TDZ)
                 break;
             p = cur->proto;
+            ok = !js_chain_step(&depth); /* the budget spent: fails, with nothing pending */
         } else if (js_is_function(p) || js_is_promise(p)) { /* the chain goes on through one */
             uint8_t attrs;
             int st = js_own_property(ctx, p, kv, out, &attrs);
@@ -56,6 +57,7 @@ static bool chain_find_from(JsContext *ctx, JsValue start, const char *k, JsValu
             if (st)
                 break;
             p = js_get_proto(ctx, p);
+            ok = !js_chain_hold(&held);
         } else {
             break;
         }
@@ -1320,7 +1322,7 @@ static JsErrorObject *stack_holder(JsContext *ctx, JsValue recv, JsValue *holder
     JsValue h = is_object_type(recv)                         ? recv
                 : js_is_undefined(recv) || js_is_null(recv) ? js_value_from_cell(&ctx->globals->gc)
                                                              : js_get_proto(ctx, recv);
-    for (int depth = 0; depth < 1000 && is_object_type(h); depth++) {
+    for (uint32_t depth = 0; is_object_type(h);) {
         JsValue rec = h;
         if ((js_is_object(h) && js_value_object(h)->obj_kind == JS_OBJ_ERROR) ||
             js_weak_side_get(ctx->stack_records, h, &rec)) {
@@ -1328,6 +1330,8 @@ static JsErrorObject *stack_holder(JsContext *ctx, JsValue recv, JsValue *holder
             return (JsErrorObject *)js_value_object(rec);
         }
         h = js_get_proto(ctx, h);
+        if (js_chain_hold(&depth)) /* a side-table lookup a link */
+            break;
     }
     return NULL;
 }

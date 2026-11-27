@@ -971,6 +971,13 @@ struct JsContext {
                              * constructors with a [Symbol.species] in V8 (js_species). GC roots. */
 };
 
+/* A Map's or a Set's iterators not yet done (js_iter.h): what a compaction or a clear of that
+ * collection walks, and how many, which is what the walk costs */
+typedef struct JsIterList {
+    struct JsIterObj *head;
+    uint32_t count;
+} JsIterList;
+
 struct JsVm {
     JsReallocFn realloc_fn;
     void *alloc_ud;
@@ -984,7 +991,7 @@ struct JsVm {
                          * seed, in which case it randomizes atom/property hashing
                          * to defeat HashDoS. Fixed for the VM's lifetime (unlike
                          * rng_state, which Math.random mutates). */
-    uint32_t regexp_live; /* live compiled patterns (each ~sizeof(Program)) */
+    uint32_t regexp_live; /* live compiled patterns */
     /* Asynchronous stop request. Written by js_vm_interrupt, which may be
      * called from another thread or a signal handler while this VM is running,
      * and only ever read. It is a one-way request flag, not synchronization:
@@ -1009,8 +1016,9 @@ struct JsVm {
     bool mark_overflow;
     JsValue **roots;
     size_t roots_len, roots_cap;
-    /* Map and Set iterators not yet done, held weakly: a delete or clear moves their positions
-     * (js_iter.h), and the collector drops the unmarked ones before it sweeps */
+    /* Map and Set iterators not yet done, held weakly: each is on its collection's list too,
+     * where a delete or clear moves its position (js_iter.h), and the collector drops the
+     * unmarked ones from both before it sweeps */
     struct JsIterObj *live_iters;
     JsModule *mirror_modules;    /* every module with export mirrors (js_module_mirrors_prune) */
     struct JsWeakObj *weak_list; /* every WeakMap, WeakSet, WeakRef, FinalizationRegistry (js_weak.h) */
@@ -1121,7 +1129,8 @@ static inline JsPromise *js_value_promise(JsValue v) { return (JsPromise *)js_va
  * with no context needed: the allocator counts every allocation (JS_WORK_ALLOC for the call and
  * each byte it gives: fresh memory costs its page faults as well as its filling, and a large
  * block that is reused and barely touched is overcharged rather than a large copy under), a new
- * string its hashing (JS_WORK_HASH a unit), and the loops that touch data without allocating
+ * string its hashing (JS_WORK_HASH a unit: the fold is a multiply a unit, each waiting for the
+ * last, about 1.3 ns), and the loops that touch data without allocating
  * (comparisons, scans, moves) count what they touch. Every JS_WORK_SETTLE bytes' worth is charged to the running fiber's fuel
  * at JS_WORK_PER_FUEL a unit, where the dispatch loop sees it at its next instruction (a budget
  * spent by it is spent there, as by an instruction; until then the allocator refuses the run's
@@ -1130,17 +1139,99 @@ static inline JsPromise *js_value_promise(JsValue v) { return (JsPromise *)js_va
  * (a search, a sort, a regexp) is charged by the native itself with js_native_charge_n, a batch at
  * a time, so the interrupt stops it too. */
 #define JS_WORK_PER_FUEL 8u
-#define JS_WORK_ALLOC 320u
-#define JS_WORK_HASH 1u
+/* An allocation's own cost is its share of the collector's as well as the allocator's: a cell
+ * that is made and dropped costs about 40 ns (an empty object, 88 bytes), and one made while
+ * other cells live, or kept, 60 to 80, the collector marking what lives once for every such
+ * heap's worth allocated. The rate is set by the second, so a loop that only makes and drops
+ * cells is charged up to twice its time (test/test_work.c has both kinds of row). It does not
+ * cover a heap held at its limit, where the collector runs every thirty-second of the limit. */
+#define JS_WORK_ALLOC 160u
+#define JS_WORK_HASH 4u
 #define JS_WORK_SETTLE 65536u
 extern _Thread_local struct JsContext *js_running_ctx; /* the context whose fiber runs, or NULL */
 extern _Thread_local uint64_t js_work_debt;
 void js_work_settle(void);
+bool js_work_refuse(uint64_t bytes); /* the allocator's question before a large block */
 static inline void js_work(uint64_t bytes) {
     js_work_debt += bytes;
     if (js_work_debt >= JS_WORK_SETTLE)
         js_work_settle();
 }
+/* The running budget is spent by work: the fiber throws the budget's error at its next
+ * instruction, whatever the native it is in gives back or reports, so a loop that allocates
+ * nothing (and so is not stopped by the allocator's refusal) asks between its pieces and stops,
+ * leaving what it works on as an interrupted loop of the script's would: valid, and unfinished. */
+static inline bool js_work_spent(void) {
+    return js_running_ctx != NULL && js_running_ctx->work_spent;
+}
+/* BYTES of work counted, a piece of a loop's at a time; true when that spent the budget */
+static inline bool js_work_over(uint64_t bytes) {
+    js_work(bytes);
+    return js_work_spent();
+}
+/* One more step, of PER bytes' worth, of a loop that allocates nothing and ends where it finds
+ * what it looks for (a scan, a comparison): counted JS_WORK_PIECE steps at a time, and true when
+ * that spent the budget, where the loop stops. *N is the steps not yet counted, which the loop
+ * counts when it ends (js_work(n * per)). */
+#define JS_WORK_PIECE 4096u
+static inline bool js_work_step(uint32_t *n, uint32_t per) {
+    if (++*n < JS_WORK_PIECE)
+        return false;
+    *n = 0;
+    return js_work_over((uint64_t)JS_WORK_PIECE * per);
+}
+/* BYTES of work that is done whole or not at all (a move of an array's elements, which stopped
+ * part way would leave the array neither as it was nor as asked): counted before it is done.
+ * False, with nothing counted, when the budget is spent or this would spend it: the work is not
+ * to be done, and the fiber throws the budget's error. */
+static inline bool js_work_ahead(uint64_t bytes) {
+    if (bytes >= JS_WORK_SETTLE ? js_work_refuse(bytes) : js_work_spent())
+        return false;
+    js_work(bytes);
+    return true;
+}
+/* What the loops over a string's units count, a unit: one looked at (about 1 ns, with its
+ * counting here), and one of a number's digits read and converted (about 2.5 ns) */
+#define JS_WORK_UNIT 3u
+#define JS_WORK_DIGIT 8u
+/* A native called by a native (js_call: Set.prototype.isSubsetOf calling `has` an entry, an
+ * iterator's `next`): the call's own cost, which no instruction pays, about 25 ns */
+#define JS_WORK_CALL 80u
+/* A function of a script's called from outside the dispatch loop (js_call: by a native, as the
+ * callback of each element, a comparator, a promise's reaction, a registry's cleanup; or by the
+ * host): a fiber taken and set up for it and the loop entered and left, about 55 ns that none
+ * of the callee's instructions pay for. Without it a.forEach(x => x) was two units an element
+ * for 57 ns each. */
+#define JS_WORK_ENTER 176u
+/* A step of an iterator object taken by a native (Array.from, toArray, a helper stepping the
+ * iterator under it): about 10 ns */
+#define JS_WORK_STEP 32u
+/* A property a native copies from one object to another (Object.assign): read, then written
+ * with all that a write looks at, 40 ns and twice that when the objects are large */
+#define JS_WORK_PROP 120u
+/* A link of a prototype chain followed, about 4 ns. A chain is as long as a script makes it
+ * (it cannot make a cycle: js_set_proto), so a walk has no bound of its own and is counted: the
+ * first links belong to the instruction that walks, and the rest are counted sixteen at a time.
+ * True when that spent the budget: the walk stops there, and whatever it then answers is not
+ * the chain's (the fiber throws before a script reads it). */
+#define JS_WORK_LINK 12u
+static inline bool js_chain_step(uint32_t *depth) {
+    return JS_UNLIKELY((++*depth & 15u) == 0) && js_work_over(16u * JS_WORK_LINK);
+}
+/* The same where each link is asked in full for a property of its own, whatever kind of value
+ * it is (own_prop_find; a lookup that goes on through a function or a promise): about 16 ns a
+ * link, each one counted past the few that every such walk has */
+#define JS_WORK_HOLDER 48u
+static inline bool js_chain_hold(uint32_t *depth) {
+    return JS_UNLIKELY(++*depth > 4) && js_work_over(JS_WORK_HOLDER);
+}
+/* js_string.c: the comparisons of the operators (===, ==, <, a switch's case, startsWith), a
+ * piece at a time. Once the budget is spent they answer at once, and what they answer (unequal;
+ * the same up to here) is not the strings': the fiber throws before anything reads it. Not for
+ * what keeps its answer (a Map's lookup, where a wrong "unequal" would keep a key twice): that
+ * is js_string_equals, which compares the whole. */
+bool js_string_equals_op(JsValue a, JsValue b);
+size_t js_units_common(const uint16_t *a, const uint16_t *b, size_t n); /* how many of the first N are the same */
 
 /* js_object.c: array helpers used by the interpreter. new_cell takes the
  * context (not just the VM) so it can set the new array's [[Prototype]] to

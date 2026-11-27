@@ -34,6 +34,11 @@ static void *realloc_impl(JsVm *vm, void *ptr, size_t old_size, size_t new_size,
      * refuses, so the native stops here; the fiber throws the budget's error for it. */
     if (limited && new_size > old_size && js_running_ctx && js_running_ctx->work_spent)
         return NULL;
+    /* A large block whose own charge (below) would spend the budget is not made at all: the
+     * charge follows the allocation, and filling 128 MB of string is not something to do on credit. */
+    if (limited && new_size > old_size && new_size >= JS_WORK_SETTLE &&
+        js_work_refuse(JS_WORK_ALLOC + new_size))
+        return NULL;
     /* Enforce the heap limit at the single byte-accounting choke point so that
      * bulk allocations (array/string buffers, hash tables) are capped too, not
      * just cell headers. What it caps is bytes_held, what the host has handed

@@ -364,6 +364,23 @@ static void test_number(void) {
     eq("(0).toFixed(2);", "0.00");
     eq("(255).toString(16);", "ff");
     eq("(255).toString(2);", "11111111");
+    /* toString(radix), digit for digit what V8 writes. A double of 2^53 and up used to index
+     * outside the digit table (a crash, or bytes of the runtime in the string), and any result
+     * past 128 characters was cut short. */
+    eq("(1e22).toString(36);", "1mmfb877tu0w000");
+    eq("(1e25).toString(7);", "305115115464104443660000000000");
+    eq("(2 ** 53).toString(3);", "1121202011211211122211100012101112");
+    eq("(2 ** 53 + 2).toString(3);", "1121202011211211122211100012101111");
+    eq("(0.1).toString(3);", "0.0022002200220022002200220022002201");
+    eq("(1.1).toString(36);", "1.3llllllllm");
+    eq("(-255.5).toString(16);", "-ff.8");
+    eq("(0.5).toString(2);", "0.1");
+    eq("[(1.5e300).toString(36).length, (2 ** 1023).toString(36).length, (2 ** 200).toString(2).length, "
+       "(2 ** -200).toString(2).length, (5e-324).toString(2).length, (-1.7976931348623157e308).toString(2).length].join();",
+       "193,198,201,202,1076,1025");
+    eq("const s = (1.7976931348623157e308).toString(2); [s.slice(0, 54), /^1{53}0{971}$/.test(s)].join();",
+       "111111111111111111111111111111111111111111111111111110,true");
+    eq("const s = (5e-324).toString(2); /^0\\.0{1073}1$/.test(s);", "true");
     eq("(-42).toFixed(0);", "-42");
     eq("(1.005).toFixed(2);", "1.00"); /* binary repr < 1.005 */
     eq("new Number(5) + 1;", "6");
@@ -2441,6 +2458,80 @@ static void test_array_string_iterator_overrides(void) {
 /* Map, Set and matchAll iterators; iteration of Maps, Sets and iterators by for-of, spread,
  * destructuring and the natives that take an iterable; Array.from; split's limit. Expected values
  * are Node's (generated from it). */
+/*
+ * Maps and Sets against a model (an array in insertion order) through a few thousand random sets,
+ * deletes and clears, with live iterators stepped in between: deletes leave tombstones that are
+ * squeezed out now and then, a clear starts over, and each collection moves its own iterators
+ * when it does either (js_iter.h). Then a forEach and a for-of that delete and add as they go, the
+ * set operations after many deletes, and WeakMap and WeakSet deletes. Expected values from Node.
+ */
+static void test_collection_model(void) {
+    eq(
+        "let seed = 12345; "
+        "function rnd(n) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; } "
+        "let out = []; "
+        "for (let round = 0; round < 60; round++) { "
+        "const m = new Map(), s = new Set(); "
+        "let model = []; "
+        "const its = []; "
+        "const K = 4 + rnd(60); "
+        "for (let step = 0; step < 400; step++) { "
+        "const op = rnd(100), k = rnd(K), key = k % 3 == 0 ? 'k' + k : k % 3 == 1 ? k : k + 0.5; "
+        "if (op < 45) { "
+        "const at = model.findIndex(e => e[0] === key); "
+        "if (at < 0) model.push([key, step]); else model[at][1] = step; "
+        "m.set(key, step); s.add(key); "
+        "} else if (op < 85) { "
+        "const at = model.findIndex(e => e[0] === key); "
+        "const had = at >= 0; "
+        "if (had) { model.splice(at, 1); for (const t of its) if (t.pos > at) t.pos--; } "
+        "if (m.delete(key) !== had || s.delete(key) !== had) throw new Error('delete result'); "
+        "} else if (op < 87) { "
+        "model = []; m.clear(); s.clear(); for (const t of its) t.pos = 0; "
+        "} else if (op < 93) { "
+        "its.push({ mi: m.entries(), si: s.values(), pos: 0, done: false }); "
+        "} else if (its.length) { "
+        "const t = its[rnd(its.length)]; "
+        "const a = t.mi.next(), b = t.si.next(); "
+        "if (t.done || t.pos >= model.length) { "
+        "if (!a.done || !b.done) throw new Error('should be done ' + round + ' ' + step); "
+        "t.done = true; "
+        "} else { "
+        "const e = model[t.pos++]; "
+        "if (a.done || a.value[0] !== e[0] || a.value[1] !== e[1] || b.value !== e[0]) "
+        "throw new Error('iter mismatch ' + round + ' ' + step); "
+        "} "
+        "} "
+        "if (m.size !== model.length || s.size !== model.length) throw new Error('size'); "
+        "if (step % 37 == 0) { "
+        "const ks = [...m.keys()], vs = [...m.values()], ss = [...s]; "
+        "for (let i = 0; i < model.length; i++) "
+        "if (ks[i] !== model[i][0] || vs[i] !== model[i][1] || ss[i] !== model[i][0] || m.get(model[i][0]) !== model[i][1] || !s.has(model[i][0])) "
+        "throw new Error('content ' + round + ' ' + step); "
+        "if (ks.length !== model.length) throw new Error('len'); "
+        "} "
+        "} "
+        "out.push(m.size); "
+        "} "
+        "const m = new Map(); for (let i = 0; i < 100; i++) m.set(i, i); "
+        "const seen = []; "
+        "m.forEach((v, k) => { seen.push(k); if (k % 2 == 0) { for (let j = k + 1; j < k + 20; j += 2) m.delete(j); } if (k == 98) m.set(1000, 1); }); "
+        "out.push(seen.join(',')); "
+        "const s = new Set(); for (let i = 0; i < 50; i++) s.add(i); "
+        "const sv = []; for (const v of s) { sv.push(v); s.delete(v); if (v < 5) s.add(v + 100); } "
+        "out.push(sv.join(','), s.size); "
+        "const A = new Set(); for (let i = 0; i < 1000; i++) A.add(i); for (let i = 0; i < 1000; i += 3) A.delete(i); "
+        "const B = new Set(); for (let i = 500; i < 1500; i++) B.add(i); "
+        "out.push([...A.difference(B)].length, [...A.symmetricDifference(B)].length, [...A.union(B)].length, [...A.intersection(B)].length, A.isSubsetOf(B), [...A.difference(B)].slice(0, 5).join()); "
+        "const wm = new WeakMap(), ws = new WeakSet(), objs = []; "
+        "for (let i = 0; i < 500; i++) { const o = { i }; objs.push(o); wm.set(o, i); ws.add(o); } "
+        "for (let i = 0; i < 500; i += 2) { if (!wm.delete(objs[i]) || !ws.delete(objs[i])) throw new Error('weak delete'); } "
+        "let okw = 0; for (let i = 0; i < 500; i++) { if (wm.has(objs[i]) === (i % 2 == 1) && ws.has(objs[i]) === (i % 2 == 1) && (i % 2 == 0 || wm.get(objs[i]) === i)) okw++; } "
+        "out.push(okw); "
+        "out.join(\"|\"); ",
+       "14|5|4|8|7|3|1|4|5|1|0|9|5|2|8|8|4|0|2|7|3|7|8|0|4|7|11|7|9|1|3|5|6|1|6|0|0|2|10|2|2|3|6|0|2|4|9|6|5|1|3|4|11|4|3|6|8|6|5|0|0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30,32,34,36,38,40,42,44,46,48,50,52,54,56,58,60,62,64,66,68,70,72,74,76,78,80,82,84,86,88,90,92,94,96,98,1000|0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,100,101,102,103,104|0|333|1000|1333|333|false|1,2,4,5,7|500");
+}
+
 static void test_iterators(void) {
     eq("const t = (l, f) => { let s; try { s = JSON.stringify(f()); } catch (e) { s = e.constructor.name + ': ' + e.message; } return l + ' ' + s; }; [t('next', () => { const it = new Map([['a', 1], ['b', 2]]).entries(); return [it.next(), it.next(), it.next(), it.next()]; }), t('done shape', () => { const r = new Set().values().next(); return [Object.keys(r), r.value === undefined, r.done]; }), t('done stays', () => { const s = new Set([1]); const it = s.values(); it.next(); it.next(); s.add(2); return [it.next(), [...it]]; }), t('kinds', () => { const m = new Map([[1, 'x']]); const s = new Set(['y']); return [[...m.keys()], [...m.values()], [...m.entries()], [...s.keys()], [...s.values()], [...s.entries()]]; }), t('tags', () => [Object.prototype.toString.call(new Map().keys()), String(new Set().entries()), String('a'.matchAll(/a/g)), `${new Map().values()}`]), t('protos', () => { const mp = Object.getPrototypeOf(new Map().keys()); return [mp === Object.getPrototypeOf(new Map().entries()), mp === Object.getPrototypeOf(new Set().values()), Object.getPrototypeOf(mp) === Object.getPrototypeOf(Object.getPrototypeOf(new Set().values())), Object.getOwnPropertyNames(mp), Object.keys(mp), mp.next.length, mp.next.name, Object.getOwnPropertyNames(new Map().keys())]; })].join(\"\\n\");",
        "next [{\"value\":[\"a\",1],\"done\":false},{\"value\":[\"b\",2],\"done\":false},{\"done\":true},{\"done\":true}]\ndone shape [[\"value\",\"done\"],true,true]\ndone stays [{\"done\":true},[]]\nkinds [[1],[\"x\"],[[1,\"x\"]],[\"y\"],[\"y\"],[[\"y\",\"y\"]]]\ntags [\"[object Map Iterator]\",\"[object Set Iterator]\",\"[object RegExp String Iterator]\",\"[object Map Iterator]\"]\nprotos [true,false,true,[\"next\"],[],0,\"next\",[]]");
@@ -3183,6 +3274,24 @@ static void test_weak(void) {
         "log.slice().sort().join();",
     };
     steps_eq(unreg, 2, "b,boom,then b");
+    /* many dead at once: their callbacks run in the order they died in (a registry nothing is
+     * unregistered from says which), the ones a callback unregisters part way do not run, and
+     * what it registers runs later */
+    const char *many[] = {
+        "globalThis.log = []; globalThis.ref = []; globalThis.tok = {};"
+        "globalThis.plain = new FinalizationRegistry(h => ref.push(h));"
+        "globalThis.reg = new FinalizationRegistry(h => { log.push(h);"
+        "  if (log.length === 70) { globalThis.un = reg.unregister(tok);"
+        "    for (let k = 0; k < 5; k++) reg.register({}, 'late' + k); } });"
+        "(() => { for (let k = 0; k <= 300; k++) { const o = {}; plain.register(o, k);"
+        "  reg.register(o, k, k % 3 === 0 ? tok : undefined); } })(); 0;",
+        "0;",
+        "const early = log.slice(0, 70), want = ref.filter(h => h % 3 !== 0 || early.includes(h));"
+        "[un, ref.length, want.length > 200 && want.length < 301,"
+        " log.filter(h => typeof h === 'number').join() === want.join(),"
+        " log.filter(h => typeof h === 'string').sort().join(), reg.unregister(tok)].join();",
+    };
+    steps_eq(many, 3, "true,301,true,true,late0,late1,late2,late3,late4,false");
     /* a token held only by the registry is weak: it goes, and unregistering is no longer possible */
     const char *tokens[] = {
         "globalThis.log = []; globalThis.keep = {}; globalThis.reg = new FinalizationRegistry(h => log.push(h));"
@@ -3279,6 +3388,7 @@ int main(void) {
     test_array_generic();
     test_function_prototype();
     test_iterators();
+    test_collection_model();
     test_iterator_helpers();
     test_v8_methods();
     test_descriptors();

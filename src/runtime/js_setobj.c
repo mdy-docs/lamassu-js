@@ -17,21 +17,6 @@ static bool nthrow(JsContext *ctx, JsValue *r, const char *msg) {
 
 /* ---- storage ---- */
 
-static bool setobj_reserve(JsVm *vm, JsSetObj *s, uint32_t want) {
-    if (want <= s->cap)
-        return true;
-    uint32_t ncap = s->cap ? s->cap * 2 : 8;
-    while (ncap < want)
-        ncap *= 2;
-    JsValue *ni = js_realloc_raw(vm, s->items, (size_t)s->cap * sizeof(JsValue),
-                                 (size_t)ncap * sizeof(JsValue));
-    if (!ni)
-        return false;
-    s->items = ni;
-    s->cap = ncap;
-    return true;
-}
-
 static int64_t setobj_find(const JsSetObj *s, JsValue value) {
     return js_valindex_find(s->index, s->index_cap, s->items, value);
 }
@@ -43,31 +28,30 @@ static bool setobj_add(JsVm *vm, JsSetObj *s, JsValue value) {
     value = js_normalize_map_key(value); /* store +0, never -0 */
     if (setobj_find(s, value) >= 0)
         return true;
-    if (!setobj_reserve(vm, s, s->count + 1))
+    if (!js_valindex_reserve(vm, &s->items, &s->cap, s->used + 1))
         return false;
-    s->items[s->count++] = value;
-    if (!js_valindex_add(vm, &s->index, &s->index_cap, s->items, s->count, s->count - 1)) {
-        s->count--; /* roll back the append; index unchanged */
+    s->items[s->used++] = value;
+    s->count++;
+    if (!js_valindex_add(vm, &s->index, &s->index_cap, s->items, s->used, s->used - 1)) {
+        s->used--; /* roll back the append; index unchanged */
+        s->count--;
         return false;
     }
     return true;
 }
 
-/* Shifts later entries left to close the gap, preserving insertion order
- * (the same O(n) tradeoff Map's delete makes). */
+/* As Map's delete: out of the index, a tombstone in the order until the next compaction. */
 static bool setobj_delete(JsVm *vm, JsSetObj *s, JsValue value) {
+    js_work(256); /* as an add: hashing and probing */
     int64_t idx = setobj_find(s, value);
     if (idx < 0)
         return false;
-    uint32_t i = (uint32_t)idx;
-    for (uint32_t k = i; k + 1 < s->count; k++)
-        s->items[k] = s->items[k + 1];
+    js_valindex_remove(s->index, s->index_cap, s->items, (uint32_t)idx);
+    s->items[(uint32_t)idx] = js_gone();
     s->count--;
-    /* The shift renumbered every entry from i on; rebuild the position index, and the
-     * iterators past i move back. */
-    js_valindex_rebuild(s->index, s->index_cap, s->items, s->count);
-    if (vm->live_iters)
-        js_iter_on_delete(vm, &s->obj, i);
+    if (js_valindex_sparse(s->count, s->used))
+        js_valindex_compact(vm, &s->iters, &s->items, &s->cap, NULL, NULL, &s->used, &s->index,
+                            &s->index_cap);
     return true;
 }
 
@@ -83,9 +67,11 @@ static bool alloc_setobj(JsContext *ctx, JsValue *out) {
     s->obj.elem_count = s->obj.elem_cap = 0;
     s->obj.proto = ctx->set_proto ? js_value_from_cell(&ctx->set_proto->gc) : js_undefined();
     s->items = NULL;
-    s->count = s->cap = 0;
+    s->count = s->used = s->cap = 0;
     s->index = NULL;
     s->index_cap = 0;
+    s->iters.head = NULL;
+    s->iters.count = 0;
     *out = js_value_from_cell(c);
     return true;
 }
@@ -156,10 +142,14 @@ static bool set_clear(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
     JsSetObj *s;
     if (!this_set(ctx, tv, &s, r))
         return false;
-    s->count = 0;
-    js_valindex_rebuild(s->index, s->index_cap, s->items, 0); /* empty the index */
-    if (ctx->vm->live_iters)
-        js_iter_on_clear(ctx->vm, &s->obj);
+    if (s->used) {
+        /* as a Map's clear: its iterators all go back to the start, or nothing is cleared */
+        if (s->iters.head && !js_work_ahead(js_valindex_iters_work(&s->iters)))
+            return nthrow(ctx, r, "out of memory");
+        s->count = s->used = 0;
+        js_valindex_clear(ctx->vm, &s->items, &s->cap, NULL, NULL, &s->index, &s->index_cap);
+        js_iter_on_clear(&s->iters);
+    }
     *r = js_undefined();
     return true;
 }
@@ -323,8 +313,8 @@ static bool set_copy(JsContext *ctx, JsSetObj *s, JsValue *out) {
     if (!alloc_setobj(ctx, out))
         return false;
     JsSetObj *c = (JsSetObj *)js_value_object(*out);
-    for (uint32_t i = 0; i < s->count; i++)
-        if (!setobj_add(ctx->vm, c, s->items[i]))
+    for (uint32_t i = 0; i < s->used; i++)
+        if (!js_is_gone(s->items[i]) && !setobj_add(ctx->vm, c, s->items[i]))
             return false;
     return true;
 }
@@ -390,7 +380,7 @@ static bool set_op(JsContext *ctx, JsValue tv, const JsValue *args, int argc, Js
             oom_hit = true;
             goto done;
         }
-        for (uint32_t i = 0; i < res->count; i++)
+        for (uint32_t i = 0; i < res->used; i++) /* a copy just made: no tombstones in it */
             snap->elems[snap->elem_count++] = res->items[i];
         v = js_value_from_cell(&snap->gc); /* rooted: the snapshot */
         JsValue e;
@@ -514,8 +504,8 @@ static bool set_isDisjointFrom(JsContext *ctx, JsValue tv, const JsValue *args, 
 
 void js_setobj_mark(JsVm *vm, JsObject *o) {
     JsSetObj *s = (JsSetObj *)o;
-    for (uint32_t i = 0; i < s->count; i++)
-        js_gc_mark_value(vm, s->items[i]);
+    for (uint32_t i = 0; i < s->used; i++)
+        js_gc_mark_value(vm, s->items[i]); /* a tombstone is no cell */
 }
 
 size_t js_setobj_release(JsVm *vm, JsObject *o) {

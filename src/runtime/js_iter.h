@@ -12,11 +12,14 @@
  * Map and Set iterators are live, as the spec has them: an entry added before the iterator
  * reaches the end is visited, one deleted before it is reached is not, and clear() sends the
  * iterator back to the start of whatever is added next. The collections keep their entries in
- * a dense array that a delete closes up, so the VM keeps a list of the collection iterators not
- * yet done (JsVm.live_iters) and a delete or clear moves the position of each one over that
- * collection (js_iter_on_delete / js_iter_on_clear). The list holds them weakly: the collector
- * drops the unmarked ones before it sweeps (js_iter_prune). An iterator leaves the list when it
- * is done, and a done iterator stays done. Array iterators read the array (or array-like) live.
+ * a dense array in which a delete leaves a tombstone, which an iterator steps over; the
+ * tombstones are squeezed out now and then, so each collection keeps a list of its iterators
+ * not yet done (JsIterList) and a compaction or a clear moves the position of each one
+ * (js_iter_on_compact / js_iter_on_clear): work the size of that collection's own list, which
+ * the collection counts before it is done (js_valindex.h). The list holds them weakly: the VM
+ * has them all on one list of its own (JsVm.live_iters), and the collector drops the unmarked
+ * ones from both before it sweeps (js_iter_prune). An iterator leaves the lists when it is
+ * done, and a done iterator stays done. Array iterators read the array (or array-like) live.
  *
  * There is no Symbol, so iterability is the engine's own: strings, arrays, Maps, Sets, the
  * iterator objects above, and any object that inherits from Iterator.prototype (whose
@@ -92,8 +95,9 @@ typedef struct JsIterObj {
     uint8_t kind;     /* JsIterKind */
     uint8_t op;       /* JS_ITER_HELPER: JsIterHelperOp */
     uint8_t state;    /* JS_ITER_HELPER: JS_HELPER_* */
-    bool live;        /* on JsVm.live_iters */
+    bool live;        /* on JsVm.live_iters and on its collection's list */
     struct JsIterObj *live_prev, *live_next;
+    struct JsIterObj *coll_prev, *coll_next;
 } JsIterObj;
 
 static inline bool js_iterobj_is(JsValue v) {
@@ -109,9 +113,10 @@ JsValue js_iterobj_new(JsContext *ctx, JsIterKind kind, JsValue target, JsValue 
  * with *out the error. IT must be rooted by the caller. */
 int js_iterobj_step(JsContext *ctx, JsIterObj *it, JsValue *out);
 
-/* A Map or Set lost the entry at POS (the later ones moved down one), or all of them. */
-void js_iter_on_delete(JsVm *vm, const JsObject *coll, uint32_t pos);
-void js_iter_on_clear(JsVm *vm, const JsObject *coll);
+/* A Map's or a Set's positions moved (MOVED[p] is where position p went, for p below USED, and
+ * COUNT where the end went), or all its entries left: ITERS, its iterators, follow. */
+void js_iter_on_compact(const JsIterList *iters, const int32_t *moved, uint32_t used, uint32_t count);
+void js_iter_on_clear(const JsIterList *iters);
 
 /* GC hooks (js_gc.c): prune runs after marking, before the sweep. */
 void   js_iter_prune(JsVm *vm);

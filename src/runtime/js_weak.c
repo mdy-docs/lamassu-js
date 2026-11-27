@@ -25,30 +25,12 @@ static bool cell_marked(JsValue v) {
 
 /* ---- storage ---- */
 
-static bool grow(JsVm *vm, JsValue **a, uint32_t cap, uint32_t ncap) {
-    JsValue *na = js_realloc_raw(vm, *a, (size_t)cap * sizeof(JsValue), (size_t)ncap * sizeof(JsValue));
-    if (!na)
-        return false;
-    *a = na;
-    return true;
-}
-
 /* Room for WANT entries in keys (and values, tokens where the kind has them) */
 static bool weak_reserve(JsVm *vm, JsWeakObj *w, uint32_t want) {
-    if (want <= w->cap)
-        return true;
-    uint32_t ncap = w->cap ? w->cap * 2 : 8;
-    while (ncap < want)
-        ncap *= 2;
     uint8_t k = w->obj.obj_kind;
-    if (!grow(vm, &w->keys, w->cap, ncap))
-        return false;
-    if ((k == JS_OBJ_WEAKMAP || k == JS_OBJ_FINREG) && !grow(vm, &w->values, w->cap, ncap))
-        return false; /* what grew is freed with the cell */
-    if (k == JS_OBJ_FINREG && !grow(vm, &w->tokens, w->cap, ncap))
-        return false;
-    w->cap = ncap;
-    return true;
+    return js_valindex_reserve(vm, &w->keys, &w->cap, want) &&
+           ((k != JS_OBJ_WEAKMAP && k != JS_OBJ_FINREG) || js_valindex_reserve(vm, &w->values, &w->vcap, want)) &&
+           (k != JS_OBJ_FINREG || js_valindex_reserve(vm, &w->tokens, &w->tcap, want));
 }
 
 static int64_t weak_find(const JsWeakObj *w, JsValue key) {
@@ -76,19 +58,22 @@ static bool weak_put(JsVm *vm, JsWeakObj *w, JsValue key, JsValue value) {
     return true;
 }
 
-/* Removes the entry at I, moving the last one into its place (there is no order to keep);
- * REINDEX rebuilds the index now (a prune rebuilds it once at the end). Allocates nothing. */
+/* Removes the entry at I, moving the last one into its place (there is no order to keep).
+ * REINDEX keeps the index right as it goes, at the cost of a lookup (a prune rebuilds it once at
+ * the end instead). Allocates nothing. */
 static void weak_remove_at(JsWeakObj *w, uint32_t i, bool reindex) {
+    if (reindex)
+        js_valindex_remove(w->index, w->index_cap, w->keys, i);
     uint32_t last = --w->count;
     if (i != last) {
+        if (reindex)
+            js_valindex_move(w->index, w->index_cap, w->keys, last, i);
         w->keys[i] = w->keys[last];
         if (w->values)
             w->values[i] = w->values[last];
         if (w->tokens)
             w->tokens[i] = w->tokens[last];
     }
-    if (reindex)
-        js_valindex_rebuild(w->index, w->index_cap, w->keys, w->count);
 }
 
 static bool weak_alloc(JsContext *ctx, uint8_t kind, JsObject *proto, bool listed, JsValue *out) {
@@ -104,13 +89,13 @@ static bool weak_alloc(JsContext *ctx, uint8_t kind, JsObject *proto, bool liste
     w->obj.elem_count = w->obj.elem_cap = 0;
     w->obj.proto = proto ? js_value_from_cell(&proto->gc) : js_undefined();
     w->keys = w->values = w->tokens = NULL;
-    w->count = w->cap = 0;
+    w->count = w->cap = w->vcap = w->tcap = 0;
     w->index = NULL;
     w->index_cap = 0;
     w->callback = js_undefined();
     w->target = js_undefined();
     w->pending = w->pending_tokens = NULL;
-    w->pending_count = w->pending_cap = 0;
+    w->pending_head = w->pending_count = w->pending_cap = w->pending_tcap = 0;
     w->weak_next = NULL;
     if (listed) {
         w->weak_next = ctx->vm->weak_list;
@@ -162,19 +147,18 @@ void js_weak_mark(JsVm *vm, JsObject *o) {
     js_gc_mark_value(vm, w->callback);
     for (uint32_t i = 0; i < w->count; i++)
         js_gc_mark_value(vm, w->values[i]); /* held values: strong */
-    for (uint32_t i = 0; i < w->pending_count; i++)
+    for (uint32_t i = w->pending_head; i < w->pending_count; i++)
         js_gc_mark_value(vm, w->pending[i]);
 }
 
 size_t js_weak_release(JsVm *vm, JsObject *o) {
     JsWeakObj *w = (JsWeakObj *)o;
-    size_t n = (size_t)w->cap * sizeof(JsValue);
-    js_realloc_raw(vm, w->keys, n, 0);
-    js_realloc_raw(vm, w->values, w->values ? n : 0, 0);
-    js_realloc_raw(vm, w->tokens, w->tokens ? n : 0, 0);
+    js_realloc_raw(vm, w->keys, (size_t)w->cap * sizeof(JsValue), 0);
+    js_realloc_raw(vm, w->values, (size_t)w->vcap * sizeof(JsValue), 0);
+    js_realloc_raw(vm, w->tokens, (size_t)w->tcap * sizeof(JsValue), 0);
     js_realloc_raw(vm, w->index, (size_t)w->index_cap * sizeof(int32_t), 0);
     js_realloc_raw(vm, w->pending, (size_t)w->pending_cap * sizeof(JsValue), 0);
-    js_realloc_raw(vm, w->pending_tokens, (size_t)w->pending_cap * sizeof(JsValue), 0);
+    js_realloc_raw(vm, w->pending_tokens, (size_t)w->pending_tcap * sizeof(JsValue), 0);
     return sizeof(JsWeakObj);
 }
 
@@ -219,7 +203,7 @@ void js_weak_prune(JsVm *vm) {
                 w->target = js_undefined();
             break;
         case JS_OBJ_FINREG:
-            for (uint32_t i = 0; i < w->pending_count; i++)
+            for (uint32_t i = w->pending_head; i < w->pending_count; i++)
                 if (js_value_is_cell(w->pending_tokens[i]) && !cell_marked(w->pending_tokens[i]))
                     w->pending_tokens[i] = js_undefined();
             for (uint32_t i = w->count; i-- > 0;) {
@@ -248,20 +232,26 @@ bool js_weak_run_cleanups(JsContext *ctx) {
     vm->weak_cleanup_pending = false;
     for (;;) {
         JsWeakObj *w = vm->weak_list;
-        while (w && !(w->obj.obj_kind == JS_OBJ_FINREG && w->pending_count))
+        while (w && !(w->obj.obj_kind == JS_OBJ_FINREG && w->pending_head < w->pending_count))
             w = w->weak_next;
         if (!w || vm->interrupt)
             return ran;
         JsValue wv = js_value_from_cell(&w->obj.gc), held = js_undefined(), res;
         js_gc_protect(vm, &wv);
         js_gc_protect(vm, &held);
-        while (w->pending_count && !vm->interrupt) {
-            held = w->pending[0]; /* in the order they died */
-            for (uint32_t i = 1; i < w->pending_count; i++) {
-                w->pending[i - 1] = w->pending[i];
-                w->pending_tokens[i - 1] = w->pending_tokens[i];
+        while (w->pending_head < w->pending_count && !vm->interrupt) {
+            held = w->pending[w->pending_head++]; /* in the order they died */
+            uint32_t left = w->pending_count - w->pending_head;
+            if (left == 0) {
+                w->pending_head = w->pending_count = 0;
+            } else if (w->pending_head >= 64 && w->pending_head >= left) {
+                /* the taken ones are half the list: the rest move down, each one once for
+                 * every one taken, so the room register reserves stays in use */
+                memmove(w->pending, w->pending + w->pending_head, left * sizeof(JsValue));
+                memmove(w->pending_tokens, w->pending_tokens + w->pending_head, left * sizeof(JsValue));
+                w->pending_head = 0;
+                w->pending_count = left;
             }
-            w->pending_count--;
             ran = true;
             /* an error the callback throws goes nowhere, as a job's does; the rest still run */
             if (!js_call(ctx, w->callback, js_undefined(), &held, 1, &res))
@@ -458,8 +448,18 @@ void js_weak_mark_kept(JsVm *vm, JsObject *kept) {
 
 void js_weak_clear_kept(JsContext *ctx) {
     JsWeakObj *w = (JsWeakObj *)ctx->weak_kept;
-    if (w && w->count) {
-        w->count = 0;
+    if (!w || !w->count)
+        return;
+    w->count = 0;
+    if (w->index_cap > 64) {
+        /* a job that kept many: the storage goes back, so that emptying it is not paid for again
+         * by every later job that keeps one */
+        js_realloc_raw(ctx->vm, w->keys, (size_t)w->cap * sizeof(JsValue), 0);
+        js_realloc_raw(ctx->vm, w->index, (size_t)w->index_cap * sizeof(int32_t), 0);
+        w->keys = NULL;
+        w->index = NULL;
+        w->cap = w->index_cap = 0;
+    } else {
         js_valindex_rebuild(w->index, w->index_cap, w->keys, 0);
     }
 }
@@ -525,15 +525,9 @@ static bool fr_register(JsContext *ctx, JsValue tv, const JsValue *args, int arg
         return (*r = js_error_fmt(ctx, "TypeError: Invalid unregisterToken ('%v')", token)), false;
     /* the pending list has room for every registration, so the collector never allocates */
     uint32_t need = w->count + w->pending_count + 1;
-    if (need > w->pending_cap) {
-        uint32_t ncap = w->pending_cap ? w->pending_cap * 2 : 8;
-        while (ncap < need)
-            ncap *= 2;
-        if (!grow(ctx->vm, &w->pending, w->pending_cap, ncap) ||
-            !grow(ctx->vm, &w->pending_tokens, w->pending_cap, ncap))
-            return nthrow(ctx, r, "out of memory");
-        w->pending_cap = ncap;
-    }
+    if (!js_valindex_reserve(ctx->vm, &w->pending, &w->pending_cap, need) ||
+        !js_valindex_reserve(ctx->vm, &w->pending_tokens, &w->pending_tcap, need))
+        return nthrow(ctx, r, "out of memory");
     if (!weak_reserve(ctx->vm, w, w->count + 1))
         return nthrow(ctx, r, "out of memory");
     w->keys[w->count] = target;
@@ -552,22 +546,31 @@ static bool fr_unregister(JsContext *ctx, JsValue tv, const JsValue *args, int a
     if (!weak_ok(token))
         return (*r = js_error_fmt(ctx, "TypeError: Invalid unregisterToken ('%v')", token)), false;
     bool removed = false;
+    /* Every registration is looked at, about 3 ns each. A token's registrations go together or
+     * not at all, so the whole is counted first and not begun on a budget that cannot pay. */
+    if (!js_work_ahead(((uint64_t)w->count + (w->pending_count - w->pending_head)) * 8))
+        return nthrow(ctx, r, "out of memory");
     for (uint32_t i = w->count; i-- > 0;) {
         if (js_strict_equals(w->tokens[i], token)) {
             weak_remove_at(w, i, false);
             removed = true;
         }
     }
-    for (uint32_t i = w->pending_count; i-- > 0;) { /* dead, its callback not run yet */
+    /* The dead whose callbacks have not run yet, which stay in the order they died in: the ones
+     * kept move down in one pass. Each one removed used to move all that followed it, so a
+     * token shared by every registration cost the square of their number. */
+    uint32_t kept = 0;
+    for (uint32_t i = w->pending_head; i < w->pending_count; i++) {
         if (js_strict_equals(w->pending_tokens[i], token)) {
-            for (uint32_t k = i + 1; k < w->pending_count; k++) {
-                w->pending[k - 1] = w->pending[k];
-                w->pending_tokens[k - 1] = w->pending_tokens[k];
-            }
-            w->pending_count--;
             removed = true;
+            continue;
         }
+        w->pending[kept] = w->pending[i];
+        w->pending_tokens[kept] = w->pending_tokens[i];
+        kept++;
     }
+    w->pending_head = 0;
+    w->pending_count = kept;
     *r = js_bool(removed);
     return true;
 }

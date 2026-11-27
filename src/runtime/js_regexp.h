@@ -21,17 +21,15 @@
 #include "regexp.h"
 
 /*
- * Cap on live compiled patterns per VM. A Program is a 21 KB struct — the
- * class table and group names are fixed arrays, the instructions are
- * allocated to size (see regexp.h) — through the VM allocator, so heap_limit
- * accounting sees all of it; this cap is defense-in-depth on top for hosts
- * that run with an unlimited heap.
+ * Cap on live compiled patterns per VM. A Program is a small header over
+ * buffers sized to the pattern (see regexp.h), all of it through the VM
+ * allocator, so heap_limit accounting sees it; this cap is defense-in-depth
+ * on top for hosts that run with an unlimited heap.
  *
  * It was 64, sized when a Program embedded its instruction array and ran to
- * ~1.8 MB. That made 64 patterns 115 MB; it makes 4096 of today's 86 MB at
- * the very worst, and a guest that holds that many is a grammar, not an
- * attack — highlight.js keeps several hundred alive across its 37 languages,
- * which is what raised it.
+ * ~1.8 MB, and became 4096 when it was a 21 KB struct: a guest that holds
+ * that many is a grammar, not an attack — highlight.js keeps several hundred
+ * alive across its 37 languages, which is what raised it.
  */
 #define JS_REGEXP_MAX_LIVE 4096
 
@@ -46,13 +44,21 @@
  */
 #define JS_REGEXP_STEP_BASE (1u << 20)
 #define JS_REGEXP_STEPS_PER_UNIT 2000u
-/* The steps a unit of fuel pays for (a step is about 0.8 ns, an instruction about 2.5): what a
- * match spends is charged to the budget, and no match may spend more than the budget has left */
-#define JS_REGEXP_STEPS_PER_FUEL 3u
-/* and what entering the engine at a start position costs, beyond its steps (about 29 ns), and a
- * match's own setting up (about 50 ns) */
-#define JS_REGEXP_POSITION_FUEL 12u
-#define JS_REGEXP_CALL_FUEL 20u
+/* What a step costs in fuel. A step on a path that goes on takes 5 to 6 ns, and one that saves
+ * a choice, or ends a path and takes the last choice up again, 10 to 12 (an instruction is about
+ * 2.6): what a match spends is charged to the budget, and no match may spend more than the
+ * budget has left. */
+#define JS_REGEXP_STEP_FUEL 4u
+/* and what entering the engine at a start position costs beyond its steps, and a match's own
+ * setting up */
+#define JS_REGEXP_POSITION_FUEL 4u
+#define JS_REGEXP_CALL_FUEL 12u
+/* A pattern keeps its match context from one match to the next, and a context keeps the backtrack
+ * stack its deepest match grew (the engine lets it reach 64 MB, V8's bound for its own; a match
+ * that needs more throws V8's RangeError). One left larger than this is freed when its match is
+ * done, as V8 frees its stack, so that one long subject does not hold memory for as long as the
+ * pattern lives. */
+#define JS_REGEXP_KEEP_STACK ((size_t)1 << 20)
 
 typedef struct JsRegExp {
     JsObject obj;     /* obj_kind == JS_OBJ_REGEXP; props hold expandos only */
@@ -64,17 +70,17 @@ typedef struct JsRegExp {
     /*
      * The engine's match-time scratch, kept between calls instead of built
      * and torn down for each one. It is what baru-re calls a reusable
-     * context: an embedded depth[MAX_AST_DEPTH] table plus the buffers each
-     * level lazily allocates, so making one per match meant zeroing tens of
-     * kilobytes and freeing a few hundred slots to match five characters.
+     * context: a table of the pattern's lookaround depths plus the buffers
+     * each level allocates at first use and grows as matches need, so one
+     * kept is one that has already grown to what this pattern's matches take.
      * vm_context_set_step_budget re-arms it per call, which is the reuse the
      * engine documents. NULL until the first match, and dropped again if a
      * match ever reports exhaustion — that flag also covers a match-time OOM,
      * after which baru-re says the context must never enter the VM again.
-     * Bounded by JS_REGEXP_MAX_LIVE, and small beside the Program above.
+     * Bounded by JS_REGEXP_MAX_LIVE.
      */
     VMContext *vctx;
-    Program prog;     /* embedded compiled pattern (large; see regexp.h) */
+    Program prog;     /* embedded compiled pattern: a header, its buffers are the engine's (see regexp.h) */
 } JsRegExp;
 
 static inline bool js_regexp_is(JsValue v) {

@@ -14,7 +14,13 @@
 
 #define ARG(i) ((i) < argc ? args[i] : js_undefined())
 
-/* ---- the live list ---- */
+/* ---- the live lists ---- */
+
+/* The list of the Map or Set IT walks (its target, until it is done) */
+static JsIterList *coll_iters(const JsIterObj *it) {
+    JsObject *o = js_value_object(it->target);
+    return o->obj_kind == JS_OBJ_MAP ? &((JsMapObj *)o)->iters : &((JsSetObj *)o)->iters;
+}
 
 static void live_link(JsVm *vm, JsIterObj *it) {
     it->live_prev = NULL;
@@ -22,9 +28,18 @@ static void live_link(JsVm *vm, JsIterObj *it) {
     if (vm->live_iters)
         vm->live_iters->live_prev = it;
     vm->live_iters = it;
+    JsIterList *l = coll_iters(it);
+    it->coll_prev = NULL;
+    it->coll_next = l->head;
+    if (l->head)
+        l->head->coll_prev = it;
+    l->head = it;
+    l->count++;
     it->live = true;
 }
 
+/* (From the collector too, before the sweep: the collection of an iterator that is going may be
+ * going with it, and is still there to be written.) */
 static void live_unlink(JsVm *vm, JsIterObj *it) {
     if (!it->live)
         return;
@@ -35,21 +50,28 @@ static void live_unlink(JsVm *vm, JsIterObj *it) {
     if (it->live_next)
         it->live_next->live_prev = it->live_prev;
     it->live_prev = it->live_next = NULL;
+    JsIterList *l = coll_iters(it);
+    if (it->coll_prev)
+        it->coll_prev->coll_next = it->coll_next;
+    else
+        l->head = it->coll_next;
+    if (it->coll_next)
+        it->coll_next->coll_prev = it->coll_prev;
+    it->coll_prev = it->coll_next = NULL;
+    l->count--;
     it->live = false;
 }
 
-void js_iter_on_delete(JsVm *vm, const JsObject *coll, uint32_t pos) {
-    for (JsIterObj *it = vm->live_iters; it; it = it->live_next) {
-        if (js_value_cell(it->target) == &coll->gc && it->index > pos)
-            it->index--;
-    }
+/* Both walk the collection's own iterators, which is work a script sets the size of: the
+ * collection counts it before it asks for the walk (js_valindex_iters_work). */
+void js_iter_on_compact(const JsIterList *iters, const int32_t *moved, uint32_t used, uint32_t count) {
+    for (JsIterObj *it = iters->head; it; it = it->coll_next)
+        it->index = it->index < used ? (uint32_t)moved[it->index] : count;
 }
 
-void js_iter_on_clear(JsVm *vm, const JsObject *coll) {
-    for (JsIterObj *it = vm->live_iters; it; it = it->live_next) {
-        if (js_value_cell(it->target) == &coll->gc)
-            it->index = 0;
-    }
+void js_iter_on_clear(const JsIterList *iters) {
+    for (JsIterObj *it = iters->head; it; it = it->coll_next)
+        it->index = 0;
 }
 
 void js_iter_prune(JsVm *vm) {
@@ -80,7 +102,7 @@ static bool inherits_iterator(JsContext *ctx, JsValue v) {
         return false;
     const JsGcCell *ip = &ctx->iterator_proto->gc;
     JsValue p = js_get_proto(ctx, v);
-    for (int depth = 0; depth < 10000 && is_obj(p); depth++) {
+    for (uint32_t depth = 0; is_obj(p) && !js_chain_step(&depth);) {
         if (js_value_cell(p) == ip)
             return true;
         p = js_get_proto(ctx, p);
@@ -98,7 +120,7 @@ typedef enum { DI_NONE, DI_ARRAY, DI_STRING, DI_MAP, DI_SET, DI_SELF } DefaultIt
 
 static DefaultIter default_iter(JsContext *ctx, JsValue v) {
     JsValue p = v;
-    for (int depth = 0; depth < 10000 && is_obj(p); depth++) {
+    for (uint32_t depth = 0; is_obj(p) && !js_chain_step(&depth);) {
         if (js_is_object(p)) {
             const JsObject *o = js_value_object(p);
             if (o == ctx->array_proto)
@@ -211,6 +233,7 @@ JsValue js_iterobj_new(JsContext *ctx, JsIterKind kind, JsValue target, JsValue 
     it->state = JS_HELPER_START;
     it->live = false;
     it->live_prev = it->live_next = NULL;
+    it->coll_prev = it->coll_next = NULL;
     if (fam == JS_ITER_PROTO_MAP || fam == JS_ITER_PROTO_SET)
         live_link(ctx->vm, it);
     return js_value_from_cell(c);
@@ -360,11 +383,16 @@ int js_iterobj_step(JsContext *ctx, JsIterObj *it, JsValue *out) {
     case JS_ITER_MAP_VALUES:
     case JS_ITER_MAP_ENTRIES: {
         JsMapObj *m = (JsMapObj *)js_value_object(it->target);
-        if (it->index >= m->count) {
+        uint32_t i = it->index;
+        while (i < m->used && js_is_gone(m->keys[i]))
+            i++;
+        if (i != it->index)
+            js_work((uint64_t)(i - it->index) * 4); /* the deleted entries stepped over */
+        if (i >= m->used) {
             finish(vm, it);
             return 0;
         }
-        uint32_t i = it->index++;
+        it->index = i + 1;
         if (it->kind == JS_ITER_MAP_KEYS) {
             *out = m->keys[i];
         } else if (it->kind == JS_ITER_MAP_VALUES) {
@@ -379,11 +407,16 @@ int js_iterobj_step(JsContext *ctx, JsIterObj *it, JsValue *out) {
     case JS_ITER_SET_VALUES:
     case JS_ITER_SET_ENTRIES: {
         JsSetObj *s = (JsSetObj *)js_value_object(it->target);
-        if (it->index >= s->count) {
+        uint32_t i = it->index;
+        while (i < s->used && js_is_gone(s->items[i]))
+            i++;
+        if (i != it->index)
+            js_work((uint64_t)(i - it->index) * 4); /* the deleted entries stepped over */
+        if (i >= s->used) {
             finish(vm, it);
             return 0;
         }
-        uint32_t i = it->index++;
+        it->index = i + 1;
         if (it->kind == JS_ITER_SET_VALUES) {
             *out = s->items[i];
         } else {
@@ -616,6 +649,7 @@ int js_iter_next(JsContext *ctx, JsIterCursor *c, JsValue *out) {
         return 1;
     }
     if (js_iterobj_is(src)) {
+        js_work(JS_WORK_STEP);
         int rc = js_iterobj_step(ctx, (JsIterObj *)js_value_object(src), out);
         if (rc <= 0)
             c->i = JS_ITER_DONE_INDEX;
@@ -941,6 +975,12 @@ static int helper_run(JsContext *ctx, JsIterObj *h, JsValue *out) {
                 int rc = under_next(ctx, h, out);
                 if (rc <= 0)
                     return rc;
+                /* a value passed over, with no instruction between it and the next to pay for
+                 * it or to stop at: about 10 ns (lamassu_internal.h) */
+                if (js_work_over(32)) {
+                    *out = js_oom_value(ctx->vm);
+                    return -1;
+                }
             }
             return under_next(ctx, h, out);
         case JS_HELPER_CONCAT: {

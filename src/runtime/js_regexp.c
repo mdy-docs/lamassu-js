@@ -93,6 +93,8 @@ typedef union {
  */
 static bool re_alloc_failed;
 static bool re_budget_was_oom;
+/* and that what stopped the match was the backtrack stack's bound, which is neither */
+static bool re_budget_was_stack;
 
 static void *re_vm_realloc(void *ud, void *ptr, size_t size) {
     JsVm *vm = ud;
@@ -445,15 +447,18 @@ static uint32_t advance_index(const JsString *s, uint32_t i, bool uni) {
 
 static const char *const re_budget_msg =
     "RangeError: regular expression step budget exhausted";
+/* V8's, when a match needs more backtrack stack than there may be */
+static const char *const re_stack_msg = "RangeError: Maximum call stack size exceeded";
 
 /* What a RE_RUN_BUDGET throws: the fuel budget's or the interrupt's error when one is pending (the
- * match was charged for, or stopped), else the step budget, or the out-of-memory it stood for. */
+ * match was charged for, or stopped), else the step budget, or the out-of-memory or the full
+ * backtrack stack it stood for. */
 static bool re_budget_throw(JsContext *ctx, JsValue *r) {
-    bool oom = re_budget_was_oom;
-    re_budget_was_oom = false;
+    bool oom = re_budget_was_oom, stack = re_budget_was_stack;
+    re_budget_was_oom = re_budget_was_stack = false;
     if (!js_is_undefined(ctx->pending_error))
         return (*r = js_take_error(ctx)), false;
-    return oom ? re_oom(ctx, r) : re_throw(ctx, r, re_budget_msg);
+    return oom ? re_oom(ctx, r) : re_throw(ctx, r, stack ? re_stack_msg : re_budget_msg);
 }
 
 /*
@@ -463,7 +468,7 @@ static bool re_budget_throw(JsContext *ctx, JsValue *r) {
  * caps[] holds (group_count+1)*2 unit offsets, -1 for an unmatched group.
  * Every call gets a fresh engine context with a step budget scaled to the
  * subject, so catastrophic backtracking returns RE_RUN_BUDGET instead of
- * hanging the VM. The steps are paid for in fuel (JS_REGEXP_STEPS_PER_FUEL):
+ * hanging the VM. The steps are paid for in fuel (JS_REGEXP_STEP_FUEL):
  * the step budget is no more than the fuel left buys, the engine polls the
  * interrupt flag, and what the match spent is charged; a budget spent or an
  * interrupt is RE_RUN_BUDGET with that error pending.
@@ -473,8 +478,10 @@ static int re_run(JsContext *ctx, JsRegExp *re, const JsString *s, uint32_t star
     Program *prog = &re->prog;
     const uint16_t *text = s->units;
     const uint16_t *text_end = text + s->length;
-    const uint16_t *captures[CAPS_MAX] = {0};
+    const uint16_t *captures[CAPS_MAX];
     bool matched = false, charge_failed = false;
+    /* the engine reads and writes the pattern's own slots and no others */
+    memset((void *)captures, 0, sizeof captures[0] * 2 * ((size_t)prog->group_count + 1));
 
     VMContext *vctx = re->vctx;
     if (!vctx) {
@@ -482,6 +489,7 @@ static int re_run(JsContext *ctx, JsRegExp *re, const JsString *s, uint32_t star
         if (!vctx) {
             re_alloc_failed = false;
             re_budget_was_oom = true;
+            re_budget_was_stack = false;
             return RE_RUN_BUDGET; /* OOM: the match was never evaluated, so it
                                    * must throw, not report a bogus non-match */
         }
@@ -489,8 +497,8 @@ static int re_run(JsContext *ctx, JsRegExp *re, const JsString *s, uint32_t star
     }
     uint64_t cap = JS_REGEXP_STEP_BASE + (uint64_t)s->length * JS_REGEXP_STEPS_PER_UNIT;
     uint64_t fuel = js_fuel_remaining(ctx);
-    uint64_t afford = fuel > UINT64_MAX / JS_REGEXP_STEPS_PER_FUEL ? UINT64_MAX
-                                                                   : fuel * JS_REGEXP_STEPS_PER_FUEL;
+    /* the steps the fuel left buys; never 0, which the engine reads as no budget at all */
+    uint64_t afford = fuel / JS_REGEXP_STEP_FUEL ? fuel / JS_REGEXP_STEP_FUEL : 1;
     bool fuel_bound = afford < cap; /* the budget, not the subject, sets how far it may go */
     vm_context_set_step_budget(vctx, fuel_bound ? afford : cap);
     _Static_assert(sizeof(JsInterruptFlag) == sizeof(int), "the engine polls an int flag");
@@ -517,22 +525,29 @@ static int re_run(JsContext *ctx, JsRegExp *re, const JsString *s, uint32_t star
             charge_failed = true;
     }
     bool exhausted = vm_context_budget_exhausted(vctx) || charge_failed;
-    bool stopped = vm_context_interrupted(vctx) || (exhausted && fuel_bound && !re_alloc_failed);
+    /* the stack's bound is not the budget's: the match pays for the steps it took and no more */
+    bool stack = vm_context_stack_exhausted(vctx) && !re_alloc_failed;
+    bool stopped = vm_context_interrupted(vctx) ||
+                   (exhausted && fuel_bound && !re_alloc_failed && !stack);
     /* what it spent, or (stopped) all there was: the error is pending when that is too much */
     if (charge_failed ||
         !js_native_charge_n(ctx, stopped ? UINT64_MAX
-                                         : JS_REGEXP_CALL_FUEL + vm_context_steps_used(vctx) / JS_REGEXP_STEPS_PER_FUEL)) {
+                                         : JS_REGEXP_CALL_FUEL +
+                                               vm_context_steps_used(vctx) * JS_REGEXP_STEP_FUEL)) {
         matched = false;
         exhausted = true;
     }
-    if (exhausted)
-        re_budget_was_oom = re_alloc_failed;
-    re_alloc_failed = false;
     if (exhausted) {
+        re_budget_was_oom = re_alloc_failed;
+        re_budget_was_stack = stack;
+    }
+    re_alloc_failed = false;
+    if (exhausted || vm_context_stack_bytes(vctx) > JS_REGEXP_KEEP_STACK) {
         /* Exhaustion also reports a match-time OOM, which can leave a depth
          * level half-initialised; baru-re's contract is that such a context
          * must never enter the VM again. Cheaper to drop it than to tell the
-         * two apart, and both are rare. */
+         * two apart, and both are rare. A context whose stack one deep match
+         * left large goes the same way (JS_REGEXP_KEEP_STACK). */
         vm_context_free(vctx);
         re->vctx = NULL;
     }
@@ -686,28 +701,49 @@ static uint32_t name_units(const char *u8, uint16_t *out, uint32_t cap) {
 
 static bool has_named_groups(const JsRegExp *re) {
     for (int g = 1; g <= re->prog.group_count; g++) {
-        if (re->prog.group_names[g][0])
+        if (program_group_name(&re->prog, g)[0])
             return true;
     }
     return false;
 }
 
-/* 1-based group index for a name, or 0 if absent */
-static int named_group_index(const JsRegExp *re, const uint16_t *name, uint32_t nlen) {
+/* 1-based group index for a name, or 0 if absent. Groups in different alternatives may share a
+ * name; of those it is the one that took part in the match CAPS, or the first when none did. */
+static int named_group_index(const JsRegExp *re, const int32_t *caps, const uint16_t *name,
+                             uint32_t nlen) {
     uint16_t buf[64];
+    int first = 0;
     for (int g = 1; g <= re->prog.group_count; g++) {
-        if (!re->prog.group_names[g][0])
+        if (!program_group_name(&re->prog, g)[0])
             continue;
-        uint32_t n = name_units(re->prog.group_names[g], buf, 64);
+        uint32_t n = name_units(program_group_name(&re->prog, g), buf, 64);
         if (n != nlen)
             continue;
         bool eq = true;
         for (uint32_t i = 0; i < n && eq; i++)
             eq = buf[i] == name[i];
-        if (eq)
+        if (!eq)
+            continue;
+        if (caps[g * 2] >= 0)
             return g;
+        if (!first)
+            first = g;
     }
-    return 0;
+    return first;
+}
+
+/* Sets groups[NAME] to group G's VALUE, for a groups object filled in group order. A name that
+ * groups in different alternatives share is one property, at the first of them's place, and
+ * holds the value of the one that took part: a later group that did not must not blank it. */
+static bool set_group(JsVm *vm, JsValue obj, JsString *name, JsValue value) {
+    JsMap *props = &js_value_object(obj)->props;
+    if (js_is_undefined(value)) {
+        bool found = false;
+        js_map_get(props, name, &found);
+        if (found)
+            return true;
+    }
+    return js_map_set(vm, props, name, value);
 }
 
 /*
@@ -728,7 +764,7 @@ static bool named_groups_obj(JsContext *ctx, JsRegExp *re, const JsString *s,
     js_gc_protect(vm, &vv);
     bool ok = true, oom = false;
     for (int g = 1; ok && g <= re->prog.group_count; g++) {
-        if (!re->prog.group_names[g][0])
+        if (!program_group_name(&re->prog, g)[0])
             continue;
         vv = indices ? pair_or_undef(ctx, caps[g * 2], caps[g * 2 + 1], &oom)
                      : substr_or_undef(vm, s, caps[g * 2], caps[g * 2 + 1], &oom);
@@ -737,13 +773,13 @@ static bool named_groups_obj(JsContext *ctx, JsRegExp *re, const JsString *s,
             break;
         }
         uint16_t nbuf[64];
-        uint32_t nlen = name_units(re->prog.group_names[g], nbuf, 64);
+        uint32_t nlen = name_units(program_group_name(&re->prog, g), nbuf, 64);
         kv = js_atom(vm, nbuf, nlen);
         if (!js_is_string(kv)) {
             ok = false;
             break;
         }
-        ok = js_map_set(vm, &js_value_object(obj)->props, js_value_string(kv), vv);
+        ok = set_group(vm, obj, js_value_string(kv), vv);
     }
     js_gc_unprotect(vm, &vv);
     js_gc_unprotect(vm, &kv);
@@ -868,7 +904,7 @@ static bool obj_type(JsValue v) {
 
 bool js_regexp_like(JsContext *ctx, JsValue v) {
     const JsGcCell *rp = &ctx->regexp_proto->gc;
-    for (int depth = 0; depth < 10000 && obj_type(v); depth++) {
+    for (uint32_t depth = 0; obj_type(v) && !js_chain_step(&depth);) {
         if (js_value_cell(v) == rp)
             return true;
         v = js_get_proto(ctx, v);
@@ -1713,7 +1749,7 @@ static void expand_replacement(UBuf *sb, JsRegExp *re, const JsString *s,
                 ub_unit(sb, '$');
                 i++;
             } else {
-                int g = named_group_index(re, rep->units + i + 2, close - (i + 2));
+                int g = named_group_index(re, caps, rep->units + i + 2, close - (i + 2));
                 if (g && caps[g * 2] >= 0)
                     ub_units(sb, s->units + caps[g * 2],
                              (uint32_t)(caps[g * 2 + 1] - caps[g * 2]));
@@ -1742,9 +1778,9 @@ static bool group_names(JsContext *ctx, const JsRegExp *re, JsValue *out) {
     bool ok = true;
     for (int g = 0; ok && g <= re->prog.group_count; g++) {
         JsValue name = js_undefined();
-        if (g && re->prog.group_names[g][0]) {
+        if (g && program_group_name(&re->prog, g)[0]) {
             uint16_t nbuf[64];
-            name = js_atom(vm, nbuf, name_units(re->prog.group_names[g], nbuf, 64));
+            name = js_atom(vm, nbuf, name_units(program_group_name(&re->prog, g), nbuf, 64));
             ok = js_is_string(name);
         }
         ok = ok && js_array_append(vm, js_value_object(arrv), name);
@@ -1771,7 +1807,7 @@ static bool groups_from_names(JsContext *ctx, JsValue names, const JsString *s,
         if (js_is_undefined(name))
             continue;
         vv = substr_or_undef(vm, s, caps[g * 2], caps[g * 2 + 1], &oom);
-        ok = !oom && js_map_set(vm, &js_value_object(obj)->props, js_value_string(name), vv);
+        ok = !oom && set_group(vm, obj, js_value_string(name), vv);
     }
     js_gc_unprotect(vm, &vv);
     js_gc_unprotect(vm, &obj);

@@ -14,12 +14,15 @@
 
 typedef struct JsSetObj {
     JsObject obj; /* obj_kind == JS_OBJ_SET; props hold expandos only */
-    JsValue *items;
-    uint32_t count, cap;
+    JsValue *items; /* [0, used): a value, or JS_SPECIAL_GONE where one was deleted */
+    uint32_t count; /* the live entries: the set's size */
+    uint32_t used;  /* the positions in use, tombstones included */
+    uint32_t cap;
     /* Open-addressed hash index over `items` (hash(value) -> position); makes
-     * add/has O(1). See js_valindex.h. NULL/0 until the first insert. */
+     * add/has/delete O(1). See js_valindex.h. NULL/0 until the first insert. */
     int32_t *index;
     uint32_t index_cap;
+    JsIterList iters; /* its iterators not yet done (js_iter.h) */
 } JsSetObj;
 
 static inline bool js_setobj_is(JsValue v) {

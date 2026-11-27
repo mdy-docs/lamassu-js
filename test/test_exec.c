@@ -561,6 +561,67 @@ static void test_real_prototypes(void) {
     expect_error("Object.setPrototypeOf({}, 5);", RUN_RUNTIME_ERR, "TypeError");
 }
 
+/*
+ * A prototype chain is as long as a script makes it, and every walk of one goes to its end: there
+ * was a bound of 1000 links (10000 in places) past which an inherited property was not found, `in`
+ * said no, `o.__proto__ = x` made an own property of that name, and an error deep in a chain did
+ * not convert to a string. A chain through functions or promises was followed by a call a link,
+ * and one of 120,000 ran off the C stack. Expected values from Node.
+ */
+static void test_long_prototype_chains(void) {
+#define DEEP_OBJ(first, n) "let top = " first ", p = top; for (let i = 0; i < " #n "; i++) p = Object.create(p); "
+    expect_result(DEEP_OBJ("{ marker: 7 }", 5000)
+                  "[p.marker, 'marker' in p, typeof p.toString, p.missing, 'missing' in p, p instanceof Object,"
+                  " top.isPrototypeOf(p)].join();",
+                  "7,true,function,,false,true,true");
+    /* the __proto__ setter is Object.prototype's, at the far end */
+    expect_result(DEEP_OBJ("{}", 5000) "const x = { tag: 'x' }; p.__proto__ = x;"
+                  " [Object.getPrototypeOf(p) === x, Object.keys(p).length, Object.getOwnPropertyNames(p).length,"
+                  " p.tag].join();",
+                  "true,0,0,x");
+    /* a read-only property at the far end refuses the write */
+    expect_result("const t = {}; Object.defineProperty(t, 'ro', { value: 1, writable: false });"
+                  DEEP_OBJ("t", 5000)
+                  "let threw = false; try { p.ro = 2; } catch (e) { threw = e instanceof TypeError; }"
+                  " p.w = 3; [threw, p.ro, Object.keys(p).join('')].join();",
+                  "true,1,w");
+    expect_result(DEEP_OBJ("new Map()", 5000) "Object.prototype.toString.call(p);", "[object Map]");
+    expect_result(DEEP_OBJ("[1, 2, 3]", 20000) "Array.from(p).join();", "1,2,3");
+    expect_result(DEEP_OBJ("/b/", 20000)
+                  "let threw = false; try { 'abc'.includes(p); } catch (e) { threw = e instanceof TypeError; } threw;",
+                  "true");
+    expect_result(DEEP_OBJ("{ name: 'N', message: 'm' }", 20000) "Error.prototype.toString.call(p);", "N: m");
+    expect_result(DEEP_OBJ("new RangeError('deep')", 20000)
+                  "[p instanceof RangeError, p.message, String(p), typeof p.stack].join();",
+                  "true,deep,RangeError: deep,string");
+#undef DEEP_OBJ
+    /* through functions, promises and a mix: each new link goes on top, where the check for a
+     * cycle has nothing to walk */
+#define DEEP_UP(leaf, link) "const leaf = " leaf "; let cur = leaf; for (let i = 0; i < 100000; i++)" \
+                            " { const g = " link "; Object.setPrototypeOf(cur, g); cur = g; } "
+    expect_result(DEEP_UP("function () {}", "function () {}") "cur.marker = 1; leaf.zzz = 2;"
+                  " [leaf.marker, 'marker' in leaf, leaf.missing, 'missing' in leaf, leaf instanceof Object,"
+                  " typeof leaf.call, leaf.zzz].join();",
+                  "1,true,,false,true,function,2");
+    expect_result(DEEP_UP("Promise.resolve(1)", "Promise.resolve(0)") "cur.marker = 1; leaf.zzz = 2;"
+                  " [leaf.marker, 'marker' in leaf, leaf.missing, 'missing' in leaf, typeof leaf.then,"
+                  " leaf instanceof Promise, leaf.zzz].join();",
+                  "1,true,,false,function,true,2");
+    expect_result(DEEP_UP("{}", "i & 1 ? function () {} : {}") "cur.marker = 1; leaf.zzz = 2;"
+                  " [leaf.marker, 'marker' in leaf, leaf.missing, 'missing' in leaf, typeof leaf.call,"
+                  " typeof leaf.toString, leaf.zzz].join();",
+                  "1,true,,false,function,function,2");
+    /* a deleted name and length are the prototype's, link after link */
+    expect_result("const f0 = function () {}; delete f0.name; delete f0.length;"
+                  DEEP_UP("f0", "function (a, b) {}; delete g.name; delete g.length")
+                  "[leaf.name === '', leaf.length, 'name' in leaf].join();",
+                  "true,0,true");
+    /* an array's constructor that is no builtin, asked for its species */
+    expect_result(DEEP_UP("function () {}", "function () {}")
+                  "const a = [1, 2]; a.constructor = leaf; Array.isArray(a.map((x) => x));", "true");
+#undef DEEP_UP
+}
+
 /* The fused instructions (SET_LOCAL_POP, INC_LOCAL, DEC_LOCAL) behave as the ones they replace:
  * ++ and -- convert as an expression's do, and a store is not fused with a POP a jump lands on
  * (a conditional's, a logical's, an optional chain's or a switch's join). Expected values from Node. */
@@ -775,7 +836,7 @@ static void test_fuel(void) {
         " n = 'a'.repeat(256) + 'b', n2 = 'b' + 'a'.repeat(256), x = 'x'.repeat(1 << 10),"
         " a = x.split('').concat(x.split('')), j = JSON.stringify(a), bt = 'a'.repeat(20) + 'X';"
         " const o = {}; for (let k = 0; k < 2000; k++) o['k' + k] = k; let t;";
-    opts.fuel = 3000000;
+    opts.fuel = 5000000; /* the setup's strings take 3.1M of it, and the cheapest case needs 8M */
     char src[1024];
     snprintf(src, sizeof src, "%s for (let i = 0; i < 20000; i++) { t = i; } 'done';", setup);
     st = run_src_opts(src, &opts, &out); /* the control: setup and the longest loop, unpaid work aside */
@@ -1538,6 +1599,35 @@ static void test_oom_is_reported(void) {
 }
 
 /*
+ * A collection keeps its keys and its values in two blocks (a FinalizationRegistry in three), and
+ * growing it asks for one after the other. With the limit refusing the second, the first has
+ * already grown, and each block has to remember its own size: with one size for both, a block of
+ * 512 bytes was later handed back as one of 256, which the allocator reads as a block of its pool.
+ * Many small collections under a limit that moves a few bytes at a time put the refusal on every
+ * block in turn; the allocator's own count of what came back does the checking.
+ */
+static void test_refused_second_block(void) {
+    static const char *const srcs[] = {
+        "const ms = []; try { for (;;) { const m = new Map(); ms.push(m);"
+        " for (let i = 0; i < 33; i++) m.set(i, i); } } catch (e) {} ms.length = 0; 1;",
+        "const ms = []; const ks = []; for (let i = 0; i < 33; i++) ks.push({});"
+        " try { for (;;) { const m = new WeakMap(); ms.push(m);"
+        " for (let i = 0; i < 33; i++) m.set(ks[i], i); } } catch (e) {} ms.length = 0; 1;",
+        "const ms = []; const ks = []; for (let i = 0; i < 33; i++) ks.push({});"
+        " try { for (;;) { const f = new FinalizationRegistry(() => {}); ms.push(f);"
+        " for (let i = 0; i < 33; i++) f.register(ks[i], i, ks[i]); } } catch (e) {} ms.length = 0; 1;",
+    };
+    for (size_t s = 0; s < sizeof srcs / sizeof srcs[0]; s++)
+        for (size_t limit = 400 * 1024; limit < 404 * 1024; limit += 32) {
+            RunOpts o = {0};
+            o.cfg.heap_limit = limit;
+            char *out = NULL;
+            run_src_opts(srcs[s], &o, &out); /* counts a check, and fails it on a miscount */
+            free(out);
+        }
+}
+
+/*
  * The regex engine used to call libc directly, so none of its memory -- the
  * compiled program, the parser's AST, class buffers, the per-match context --
  * was counted in bytes_live or refused by heap_limit. A guest could hold regex
@@ -1917,6 +2007,7 @@ int main(void) {
     test_interrupt();
     test_error_cause();
     test_oom_is_reported();
+    test_refused_second_block();
     test_arithmetic();
     test_cover_grammar();
     test_strings();
@@ -1938,6 +2029,7 @@ int main(void) {
     test_error_stack();
     test_new();
     test_real_prototypes();
+    test_long_prototype_chains();
     test_closures();
     test_fused_ops();
     test_exceptions();

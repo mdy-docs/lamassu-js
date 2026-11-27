@@ -257,6 +257,16 @@ JsString *js_op_to_string(JsContext *ctx, JsValue v) {
     return primitive_to_string(ctx, p);
 }
 
+/* After js_primitive_to_number(P) for what keeps the number (a native's argument, an operand
+ * whose result is stored): a long string's text is work, and where reading it spent the budget
+ * there is no number to keep (js_units_to_number). False, the error pending: the instruction
+ * fails, and the budget's error is what it throws. */
+static inline bool number_read(JsContext *ctx, JsValue p) {
+    if (JS_UNLIKELY(js_is_string(p) && js_work_spent()))
+        return fail_oom(ctx);
+    return true;
+}
+
 bool js_op_to_number(JsContext *ctx, JsValue v, double *out) {
     if (js_is_number(v)) {
         *out = js_get_number(v);
@@ -272,14 +282,14 @@ bool js_op_to_number(JsContext *ctx, JsValue v, double *out) {
         return fail_ascii(ctx, "TypeError: Cannot convert a BigInt value to a number");
     }
     *out = js_primitive_to_number(p);
-    return true;
+    return number_read(ctx, p);
 }
 
 bool js_strict_equals(JsValue a, JsValue b) {
     if (js_is_number(a) && js_is_number(b))
         return js_get_number(a) == js_get_number(b);
     if (js_is_string(a) && js_is_string(b))
-        return js_string_equals(a, b);
+        return js_string_equals_op(a, b);
     if (JS_UNLIKELY(js_is_bigint(a)) && js_is_bigint(b))
         return js_bigint_equal(js_value_bigint(a), js_value_bigint(b));
     return a.bits == b.bits;
@@ -319,7 +329,7 @@ __attribute__((noinline)) static int loose_eq_values(JsContext *ctx, JsValue a, 
         if (an && bn)
             return js_get_number(a) == js_get_number(b);
         if (as && bs)
-            return js_string_equals(a, b);
+            return js_string_equals_op(a, b);
         bool acell = is_object_type(a), bcell = is_object_type(b);
         if (acell && bcell)
             return a.bits == b.bits;
@@ -376,11 +386,8 @@ __attribute__((noinline)) static int js_compare_values(JsContext *ctx, JsValue a
     }
     if (js_is_string(a) && js_is_string(b)) {
         JsString *x = js_value_string(a), *y = js_value_string(b);
-        uint32_t n = x->length < y->length ? x->length : y->length, i = 0;
-        while (i < n && x->units[i] == y->units[i])
-            i++;
-        if (i > 64)
-            js_work(i + i / 2); /* a unit compared: about 0.45 ns */
+        uint32_t n = x->length < y->length ? x->length : y->length;
+        uint32_t i = (uint32_t)js_units_common(x->units, y->units, n);
         if (i < n)
             return x->units[i] < y->units[i] ? -1 : 1;
         return x->length == y->length ? 0 : (x->length < y->length ? -1 : 1);
@@ -513,12 +520,6 @@ static JsString *to_prop_key(JsContext *ctx, JsValue key) {
 static JsString *single_unit_string(JsVm *vm, uint16_t u) {
     return js_string_cell_new(vm, &u, 1);
 }
-
-/* Bound on [[Prototype]] chain walks; script code has no way to construct a
- * cycle (a literal's `__proto__: v` is set on an object nothing else has yet, and the
- * __proto__ setter and Object.setPrototypeOf refuse one), so this only guards
- * hostile/corrupt bytecode. */
-#define JS_PROTO_CHAIN_LIMIT 1000
 
 /* Whether V is an object to the language (typeof "object" or "function", not null): functions and
  * promises are their own kinds of cell here */
@@ -732,9 +733,14 @@ int js_set_proto(JsContext *ctx, JsValue v, JsValue proto) {
     JsObject *flags_of = js_is_object(v) ? js_value_object(v) : js_cell_props(ctx, v, false);
     if (flags_of && (flags_of->obj_flags & JS_OBJ_NO_ADD))
         return 1;
-    for (JsValue p = proto; is_object_type(p); p = js_get_proto(ctx, p))
+    uint32_t links = 0;
+    for (JsValue p = proto; is_object_type(p); p = js_get_proto(ctx, p)) {
         if (p.bits == v.bits)
             return 2;
+        if (js_work_step(&links, JS_WORK_LINK))
+            return 4;
+    }
+    js_work((uint64_t)links * JS_WORK_LINK);
     JsValue np = is_object_type(proto) ? proto : js_undefined();
     if (js_is_object(v)) {
         js_object_set_proto(js_value_object(v), np);
@@ -747,13 +753,6 @@ int js_set_proto(JsContext *ctx, JsValue v, JsValue proto) {
         }
     }
     return 0;
-}
-
-/* A lookup that has reached P, a [[Prototype]] that is a function or promise: [[Get]] on it,
- * which goes on up its own chain. Null (undefined here): not found. Out of line: chains that
- * pass through a function or promise are rare. */
-JS_COLD static JsPropStatus proto_value_get(JsContext *ctx, JsValue p, JsValue key, JsValue *out) {
-    return is_object_type(p) ? get_property(ctx, p, key, out) : JS_PROP_OK;
 }
 
 /* The own-property object of a function value (closure or native) or a promise: what a script
@@ -854,8 +853,12 @@ JS_COLD static JsPropStatus cell_get_key(JsContext *ctx, JsValue base, JsValue k
 }
 
 /* A promise's property: what a script wrote onto it, then Promise.prototype's and
- * Object.prototype's. Out of line: promises are rarely property bases. */
-JS_COLD static JsPropStatus promise_get(JsContext *ctx, JsValue p, JsValue key, JsValue *out) {
+ * Object.prototype's, or, when a script gave it another [[Prototype]], nothing more: that one
+ * is in *UP (else undefined) and the lookup goes on there. Out of line: promises are rarely
+ * property bases. */
+JS_COLD static JsPropStatus promise_get(JsContext *ctx, JsValue p, JsValue key, JsValue *out,
+                                        JsValue *up) {
+    *up = js_undefined();
     if (!js_is_string(key))
         return cell_get_key(ctx, p, key, out);
     JsObject *own = js_cell_props(ctx, p, false);
@@ -866,8 +869,10 @@ JS_COLD static JsPropStatus promise_get(JsContext *ctx, JsValue p, JsValue key, 
             return st;
     }
     JsPromise *pr = (JsPromise *)js_value_cell(p);
-    if (pr->proto_set)
-        return proto_value_get(ctx, pr->own_proto, key, out);
+    if (pr->proto_set) {
+        *up = pr->own_proto;
+        return JS_PROP_OK;
+    }
     return proto_table_lookup(ctx, ctx->promise_methods, key, out);
 }
 
@@ -894,14 +899,6 @@ JS_COLD static void drop_static(JsGcCell *c, JsString *k) {
 /* A function's `name` or `length` (KEY) as Object.defineProperty redefined it: kept among its own
  * properties, where it shadows the one the function has by nature. True when there is one (its
  * value in *OUT, unless OUT is NULL). Allocates nothing: KEY is an atom. */
-/* fn.name or fn.length once deleted: its prototype's, as any other inherited property
- * (Function.prototype's "" and 0 unless a script gave the function another prototype) */
-JS_COLD static JsPropStatus function_inherited_special(JsContext *ctx, JsValue fn, JsValue key, JsValue *out) {
-    JsValue proto = js_get_proto(ctx, fn);
-    *out = js_undefined();
-    return is_object_type(proto) ? get_property(ctx, proto, key, out) : JS_PROP_OK;
-}
-
 JS_NOINLINE static bool function_defined_special(JsContext *ctx, JsValue fn, JsValue key, JsValue *out) {
     JsObject *own = js_cell_props(ctx, fn, false);
     if (!own || !own->props.count)
@@ -1061,7 +1058,7 @@ __attribute__((noinline)) static bool exotic_proto_has(JsObject *po, JsValue key
 }
 
 __attribute__((noinline)) static JsPropStatus parent_ctor_lookup(JsContext *ctx, JsNative *p, JsValue key,
-                                                               JsValue *out);
+                                                               JsValue *out, JsValue *up);
 
 /*
  * ToPropertyKey (7.1.19) of a key that is an object, for an access on a base that has properties:
@@ -1129,9 +1126,25 @@ __attribute__((noinline)) static JsPropStatus has_property_object_key(JsContext 
     return st;
 }
 
+/* The lookup goes on at P, the [[Prototype]] of what it has reached when that is a function or
+ * a promise or has one for its own (null, undefined here: there is no more, and nothing was
+ * found). Not a call: a chain is as long as a script makes it, and the stack is not. */
+#define GET_UP(p)                         \
+    do {                                  \
+        JsValue up_ = (p);                \
+        if (!is_object_type(up_))         \
+            return JS_PROP_OK;            \
+        if (js_chain_hold(&hops))         \
+            return JS_PROP_OOM;           \
+        base = up_;                       \
+        goto again;                       \
+    } while (0)
+
 static JsPropStatus get_property(JsContext *ctx, JsValue base, JsValue key,
                                  JsValue *out) {
     JsVm *vm = ctx->vm;
+    uint32_t hops = 0;
+again:
     *out = js_undefined();
     if (is_nullish(base))
         return JS_PROP_TYPE_ERROR;
@@ -1192,7 +1205,7 @@ static JsPropStatus get_property(JsContext *ctx, JsValue base, JsValue key,
          * object and instances' .proto was set to it at allocation, same
          * mechanism `new Foo()` uses for user-defined constructors. */
         JsValue proto = o->proto;
-        for (int depth = 0; depth < JS_PROTO_CHAIN_LIMIT && js_is_object(proto); depth++) {
+        for (uint32_t depth = 0; js_is_object(proto);) {
             JsObject *po = js_value_object(proto);
             if (JS_UNLIKELY(po->obj_kind != JS_OBJ_PLAIN)) { /* an array as a prototype, ... */
                 JsPropStatus st;
@@ -1206,15 +1219,22 @@ static JsPropStatus get_property(JsContext *ctx, JsValue base, JsValue key,
                 return JS_PROP_OK;
             }
             proto = po->proto;
+            if (js_chain_step(&depth))
+                return JS_PROP_OOM;
         }
         if (JS_UNLIKELY(js_is_function(proto) || js_is_promise(proto)))
-            return proto_value_get(ctx, proto, key, out); /* Object.create(fn) */
+            GET_UP(proto); /* Object.create(fn) */
         return JS_PROP_OK;
     }
     if (js_is_number(base))
         return proto_table_lookup(ctx, ctx->number_methods, key, out);
-    if (js_is_promise(base))
-        return promise_get(ctx, base, key, out);
+    if (js_is_promise(base)) {
+        JsValue up;
+        JsPropStatus st = promise_get(ctx, base, key, out, &up);
+        if (st != JS_PROP_OK)
+            return st;
+        GET_UP(up);
+    }
     if (js_is_function(base)) {
         if (JS_UNLIKELY(!js_is_string(key)))
             return cell_get_key(ctx, base, key, out);
@@ -1224,8 +1244,10 @@ static JsPropStatus get_property(JsContext *ctx, JsValue base, JsValue key,
         if (JS_UNLIKELY(is_name_key(key) || is_length_key(key))) {
             if (function_defined_special(ctx, base, key, out))
                 return JS_PROP_OK;
+            /* deleted: its prototype's, as any other inherited property (Function.prototype's
+             * "" and 0 unless a script gave the function another prototype) */
             if (JS_UNLIKELY(!js_function_has_own_special(base, is_name_key(key))))
-                return function_inherited_special(ctx, base, key, out);
+                GET_UP(js_get_proto(ctx, base));
         }
         if (is_name_key(key)) {
             JsString *nm = js_function_name(base);
@@ -1257,13 +1279,16 @@ static JsPropStatus get_property(JsContext *ctx, JsValue base, JsValue key,
         /* a bare compiled function (JS_KIND_FUNCTION) is tagged a function too and has no slot */
         if (JS_UNLIKELY(c->kind == JS_KIND_CLOSURE ? ((JsClosure *)c)->proto_set
                         : c->kind == JS_KIND_NATIVE && ((JsNative *)c)->proto_set))
-            return proto_value_get(ctx, c->kind == JS_KIND_CLOSURE ? ((JsClosure *)c)->own_proto
-                                                                   : ((JsNative *)c)->own_proto,
-                                   key, out);
+            GET_UP(c->kind == JS_KIND_CLOSURE ? ((JsClosure *)c)->own_proto : ((JsNative *)c)->own_proto);
         if (JS_UNLIKELY(c->kind == JS_KIND_CLOSURE && (((JsClosure *)c)->fn->fn_flags & JS_FN_ASYNC)))
-            return proto_value_get(ctx, js_value_from_cell(&ctx->async_function_proto->gc), key, out);
-        if (c->kind == JS_KIND_NATIVE && ((JsNative *)c)->parent)
-            return parent_ctor_lookup(ctx, ((JsNative *)c)->parent, key, out);
+            GET_UP(js_value_from_cell(&ctx->async_function_proto->gc));
+        if (c->kind == JS_KIND_NATIVE && ((JsNative *)c)->parent) {
+            JsValue up;
+            JsPropStatus st = parent_ctor_lookup(ctx, ((JsNative *)c)->parent, key, out, &up);
+            if (st != JS_PROP_OK)
+                return st;
+            GET_UP(up);
+        }
         /* Function.prototype methods (call), shared by closures and natives */
         return proto_table_lookup(ctx, ctx->function_methods, key, out);
     }
@@ -1390,10 +1415,14 @@ static inline const char *write_blocked(JsContext *ctx, JsObject *o, JsValue key
  * such prototype is write_blocked's SET_INHERITED). A few loads; chain_write then looks. */
 static inline bool chain_may_be_read_only(const JsObject *o) {
     JsValue p = o->proto;
-    for (; js_is_object(p); p = js_value_object(p)->proto)
+    uint32_t depth = 0;
+    for (; js_is_object(p); p = js_value_object(p)->proto) {
         if (JS_UNLIKELY(js_value_object(p)->obj_flags &
                         (JS_OBJ_FROZEN | JS_OBJ_ATTRS | JS_OBJ_PROTO_CELL)))
             return true;
+        if (js_chain_step(&depth))
+            return true; /* the budget is spent: chain_write says so */
+    }
     return false;
 }
 
@@ -1646,7 +1675,7 @@ static JsPropStatus has_property(JsContext *ctx, JsValue base, JsValue key,
         return JS_PROP_OK;
     }
     JsValue proto = o->proto;
-    for (int depth = 0; depth < JS_PROTO_CHAIN_LIMIT && js_is_object(proto); depth++) {
+    for (uint32_t depth = 0; js_is_object(proto);) {
         JsObject *po = js_value_object(proto);
         if (JS_UNLIKELY(po->obj_kind != JS_OBJ_PLAIN) && exotic_proto_has(po, key)) {
             *out = true;
@@ -1658,9 +1687,11 @@ static JsPropStatus has_property(JsContext *ctx, JsValue base, JsValue key,
             return JS_PROP_OK;
         }
         proto = po->proto;
+        if (js_chain_step(&depth))
+            return JS_PROP_OOM;
     }
     if (js_is_function(proto) || js_is_promise(proto)) /* the chain goes on through one */
-        return has_property(ctx, proto, js_value_from_cell(&k->gc), out);
+        return cell_has_property(ctx, proto, js_value_from_cell(&k->gc), out);
     return JS_PROP_OK;
 }
 
@@ -1809,6 +1840,8 @@ __attribute__((noinline)) static bool add_slow(JsContext *ctx, JsFiber *fb, uint
         return true;
     }
     double x = js_primitive_to_number(a) + js_primitive_to_number(b);
+    if (!number_read(ctx, a) || !number_read(ctx, b))
+        return false;
     fb->sp--;
     fb->stack[fb->sp - 1] = js_number(x);
     return true;
@@ -1840,6 +1873,8 @@ __attribute__((noinline)) static bool update_slow(JsContext *ctx, JsFiber *fb, u
         nv = js_value_from_cell(&r->gc);
     } else {
         double d = js_primitive_to_number(v);
+        if (!number_read(ctx, v))
+            return false;
         fb->stack[fb->sp - 1] = js_number(d); /* the old value, ToNumeric */
         nv = js_number(d + (dec ? -1.0 : 1.0));
     }
@@ -1891,7 +1926,7 @@ JS_COLD static int number_operands(JsContext *ctx, JsFiber *fb, uint32_t ip,
     if (!js_is_bigint(x) && !js_is_bigint(y)) {
         *a = js_primitive_to_number(x);
         *b = js_primitive_to_number(y);
-        return 1;
+        return number_read(ctx, x) && number_read(ctx, y);
     }
     if (!js_is_bigint(x) || !js_is_bigint(y))
         return fail_ascii(ctx, "TypeError: Cannot mix BigInt and other types, use explicit conversions");
@@ -1918,7 +1953,7 @@ JS_COLD static int number_operand(JsContext *ctx, JsFiber *fb, uint32_t ip,
     }
     if (!js_is_bigint(v)) {
         *d = js_primitive_to_number(v);
-        return 1;
+        return number_read(ctx, v);
     }
     const JsFrame *fr = &fb->frames[fb->frame_count - 1];
     uint8_t op = fr->closure->fn->code[ip - 1];
@@ -2124,9 +2159,15 @@ __attribute__((noinline)) static int instance_of(JsContext *ctx, JsValue v, JsVa
         *err = js_error_fmt(ctx, "TypeError: Function has non-object prototype '%v' in instanceof check", proto);
         return -1;
     }
-    for (JsValue p = js_get_proto(ctx, v); is_object_type(p); p = js_get_proto(ctx, p))
+    uint32_t depth = 0;
+    for (JsValue p = js_get_proto(ctx, v); is_object_type(p); p = js_get_proto(ctx, p)) {
         if (p.bits == proto.bits)
             return 1;
+        if (js_chain_step(&depth)) {
+            *err = js_oom_value(ctx->vm);
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -4453,18 +4494,6 @@ static JsFiber *spawn_fiber(JsContext *ctx, JsClosure *cl, JsValue this_val,
         memset((char *)fb + sizeof(JsGcCell), 0, sizeof *fb - sizeof(JsGcCell));
     }
     fb->error = js_undefined();
-    /* Fuel is a shared budget, not a per-fiber allowance: a fiber spawned by a
-     * native re-entering the interpreter inherits the caller's *remaining*
-     * fuel so a script cannot refill the budget by making nested calls.
-     *
-     * A top-level fiber (no current fiber) draws from ctx->fuel_left rather
-     * than ctx->fuel, because every microtask the job queue runs arrives here
-     * as a top-level fiber too. Charging those to ctx->fuel would hand each one
-     * a full tank, and `function f(){ Promise.resolve().then(f); }` would then
-     * run forever under any budget. A remainder of 0 means the turn is spent:
-     * start at 1 so the very first instruction throws (0 would underflow into
-     * an unlimited budget). */
-    fb->fuel = fiber_start_fuel(ctx);
 
     /*
      * Root the new fiber for the rest of setup. Until the caller installs it as
@@ -4492,10 +4521,59 @@ static JsFiber *spawn_fiber(JsContext *ctx, JsClosure *cl, JsValue this_val,
         *err = rc == -2 ? "RangeError: Maximum call stack size exceeded" : "out of memory";
         goto done;
     }
+    /* Fuel is a shared budget, not a per-fiber allowance: a fiber spawned by a
+     * native re-entering the interpreter inherits the caller's *remaining*
+     * fuel so a script cannot refill the budget by making nested calls.
+     *
+     * A top-level fiber (no current fiber) draws from ctx->fuel_left rather
+     * than ctx->fuel, because every microtask the job queue runs arrives here
+     * as a top-level fiber too. Charging those to ctx->fuel would hand each one
+     * a full tank, and `function f(){ Promise.resolve().then(f); }` would then
+     * run forever under any budget. A remainder of 0 means the turn is spent:
+     * start at 1 so the very first instruction throws (0 would underflow into
+     * an unlimited budget).
+     *
+     * Read last: the setup above allocates, and work it counts that comes to be charged there
+     * (a stack for a hundred thousand arguments) is charged to the fuel this starts from. Read
+     * before, the fiber started with what the caller had had, and handed that back. */
+    fb->fuel = fiber_start_fuel(ctx);
     result = fb;
 done:
     js_gc_unprotect(vm, &fb_val);
     return result;
+}
+
+/* A call into CTX from outside its dispatch loop starts here, before the callee's fiber is made:
+ * from here on the work counted is CTX's. Before, it is not: the host's own when no run is going
+ * on (compiling, building its objects), which nobody is charged for, or another context's,
+ * whose native is calling into this one and which gets its count back at the end. The fiber's
+ * setup used to be counted before the change (advance_fiber's, which a fiber resumed by a job
+ * still goes by), so a call from the host had it for nothing and a call from another context
+ * left it on the caller's budget. */
+typedef struct WorkScope {
+    JsContext *outer;
+    uint64_t debt;
+} WorkScope;
+
+static void work_enter(JsContext *ctx, WorkScope *ws) {
+    ws->outer = js_running_ctx;
+    ws->debt = 0;
+    if (ws->outer != ctx) {
+        ws->debt = js_work_debt;
+        js_work_debt = 0;
+        js_running_ctx = ctx;
+    }
+    js_work(JS_WORK_ENTER);
+}
+
+static void work_leave(JsContext *ctx, WorkScope *ws) {
+    if (ws->outer == ctx)
+        return;
+    js_work_settle(); /* what a fiber that never ran left counted */
+    js_running_ctx = ws->outer;
+    js_work_debt = ws->outer ? ws->debt : 0;
+    if (!ws->outer) /* the run is over, as advance_fiber has it */
+        ctx->work_spent = false;
 }
 
 /* An async call from the interpreter loop: the callee gets a fiber and a promise, and becomes
@@ -4647,8 +4725,11 @@ static bool call_async(JsContext *ctx, JsClosure *cl, JsValue this_val,
     JsValue pv = js_value_from_cell(&p->gc);
     js_gc_protect(vm, &pv); /* keep the result promise alive across spawn/run */
     const char *err;
+    WorkScope ws;
+    work_enter(ctx, &ws);
     JsFiber *fb = spawn_fiber(ctx, cl, this_val, args, argc, false, &err);
     if (!fb) {
+        work_leave(ctx, &ws);
         js_gc_unprotect(vm, &pv);
         return false;
     }
@@ -4656,6 +4737,7 @@ static bool call_async(JsContext *ctx, JsClosure *cl, JsValue this_val,
     fb->is_async = true;
     JsValue tmp;
     advance_fiber(ctx, fb, &tmp); /* settles pv if it completes now; else parks */
+    work_leave(ctx, &ws);
     ctx->raise_fresh = false; /* what it threw is in the promise: the caller goes on */
     js_gc_unprotect(vm, &pv);
     *out = pv;
@@ -4685,8 +4767,11 @@ static bool run_closure(JsContext *ctx, JsClosure *cl, JsValue this_val,
      * not written until the fiber has the arguments: spawning allocates, and a collection there
      * with the slot already cleared freed the argument under the callee. */
     const char *err;
+    WorkScope ws;
+    work_enter(ctx, &ws);
     JsFiber *fb = spawn_fiber(ctx, cl, this_val, args, argc, construct, &err);
     if (!fb) {
+        work_leave(ctx, &ws);
         JsString *s = js_ascii_cell(ctx->vm, err);
         *result = s ? js_value_from_cell(&s->gc) : js_undefined();
         return false;
@@ -4694,6 +4779,7 @@ static bool run_closure(JsContext *ctx, JsClosure *cl, JsValue this_val,
     *result = js_undefined();
     JsRunStatus st = advance_fiber(ctx, fb, result);
     fiber_recycle(ctx, fb, st);
+    work_leave(ctx, &ws);
     return st == JS_RUN_DONE;
 }
 
@@ -4716,6 +4802,12 @@ bool js_call(JsContext *ctx, JsValue fn, JsValue this_val, const JsValue *args,
     JsGcCell *c = js_value_cell(fn);
     if (c->kind == JS_KIND_NATIVE) {
         JsNative *nf = (JsNative *)c;
+        /* a native calling a native, with no instruction between them to pay or to stop: the
+         * call is counted, and is not made once the budget is spent */
+        if (js_work_over(JS_WORK_CALL)) {
+            *result = js_oom_value(ctx->vm);
+            return false;
+        }
         return call_native(ctx, ctx->fiber, nf, this_val, args, argc, false, result);
     }
     JsClosure *cl;
@@ -4804,11 +4896,14 @@ static const char SPECIES_NOT_CTOR[] = "TypeError: object.constructor[Symbol.spe
 /* C[Symbol.species] is C: C is, or inherits from, one of the constructors V8 gives the getter
  * (which answers `this`). Anything else has none. */
 static bool has_species(JsContext *ctx, JsValue c) {
+    uint32_t depth = 0;
     for (JsValue p = c; is_object_type(p); p = js_get_proto(ctx, p)) {
         for (int i = 0; i < JS_SPECIES__COUNT; i++) {
             if (ctx->species_ctors[i] && js_is_function(p) && js_value_cell(p) == &ctx->species_ctors[i]->gc)
                 return true;
         }
+        if (js_chain_step(&depth))
+            break;
     }
     return false;
 }
@@ -5122,8 +5217,9 @@ bool js_builtin_lengths_apply(JsContext *ctx) {
  * one's own properties and statics, up its chain, then Function.prototype's and Object.prototype's. Out of line: it is
  * the cold end of a function property read. */
 __attribute__((noinline)) static JsPropStatus parent_ctor_lookup(JsContext *ctx, JsNative *p, JsValue key,
-                                                               JsValue *out) {
-    for (int depth = 0; p && depth < JS_PROTO_CHAIN_LIMIT; p = p->parent, depth++) {
+                                                               JsValue *out, JsValue *up) {
+    *up = js_undefined();
+    for (; p; p = p->parent) { /* the engine's own constructors: a few */
         if (p->props) {
             bool found;
             JsPropStatus st = method_lookup(ctx, p->props, key, out, &found);
@@ -5136,8 +5232,10 @@ __attribute__((noinline)) static JsPropStatus parent_ctor_lookup(JsContext *ctx,
             if (st != JS_PROP_OK || found)
                 return st;
         }
-        if (p->proto_set) /* a script gave this one another [[Prototype]] */
-            return proto_value_get(ctx, p->own_proto, key, out);
+        if (p->proto_set) { /* a script gave this one another [[Prototype]]: on from there */
+            *up = p->own_proto;
+            return JS_PROP_OK;
+        }
     }
     return proto_table_lookup(ctx, ctx->function_methods, key, out);
 }
@@ -5275,15 +5373,21 @@ JS_NOINLINE static JsPropStatus cell_has_property(JsContext *ctx, JsValue base, 
         return JS_PROP_OOM;
     JsValue kv = js_value_from_cell(&k->gc); /* an atom, held weakly: rooted for the walk */
     js_gc_protect(ctx->vm, &kv);
-    uint8_t attrs;
-    JsObject *mo;
     JsPropStatus st = JS_PROP_OK;
-    if (own_prop_find(ctx, base, kv, &attrs, &mo) != OWN_NONE) {
-        *out = true;
-    } else {
-        JsValue proto = js_get_proto(ctx, base);
-        if (is_object_type(proto))
-            st = has_property(ctx, proto, kv, out);
+    uint32_t depth = 0;
+    /* each link asked for a property of its own, whatever it is (an object's are has_property's
+     * too): a loop, since a chain is as long as a script makes it and the stack is not */
+    for (JsValue h = base; is_object_type(h); h = js_get_proto(ctx, h)) {
+        uint8_t attrs;
+        JsObject *mo;
+        if (own_prop_find(ctx, h, kv, &attrs, &mo) != OWN_NONE) {
+            *out = true;
+            break;
+        }
+        if (js_chain_hold(&depth)) {
+            st = JS_PROP_OOM;
+            break;
+        }
     }
     js_gc_unprotect(ctx->vm, &kv);
     return st;
@@ -5322,7 +5426,11 @@ JS_NOINLINE static bool chain_write(JsContext *ctx, JsValue base, JsValue key, J
      * roots it. */
     JsValue kv = js_value_from_cell(&ks->gc);
     JsValue holder = base;
-    for (int depth = 0; depth < JS_PROTO_CHAIN_LIMIT && !is_nullish(holder); depth++) {
+    if (JS_UNLIKELY(js_work_spent())) { /* chain_may_be_read_only stopped part way */
+        *st = JS_PROP_OOM;
+        return true;
+    }
+    for (uint32_t depth = 0; !is_nullish(holder);) {
         uint8_t attrs;
         JsObject *mo;
         if (own_prop_find(ctx, holder, kv, &attrs, &mo) != OWN_NONE) {
@@ -5347,6 +5455,10 @@ JS_NOINLINE static bool chain_write(JsContext *ctx, JsValue base, JsValue key, J
             return true;
         }
         holder = js_get_proto(ctx, holder);
+        if (js_chain_hold(&depth)) {
+            *st = JS_PROP_OOM;
+            return true;
+        }
     }
     return false;
 }
@@ -5608,9 +5720,17 @@ static bool fuel_charge(JsContext *ctx, uint64_t *fuel, uint64_t n) {
     return true;
 }
 
+/* The running fiber is unwinding with the budget's error already on its way: its fuel stands at
+ * 1 and what the unwinding does is not refused. A fiber at 1 that is not unwinding has one unit
+ * left (the call that entered the native took the one before), and work spends it. */
+static bool budget_raised(const JsContext *ctx, const uint64_t *fuel) {
+    return *fuel + ctx->fuel_rest <= 1 && (!ctx->fiber || ctx->fiber->failed);
+}
+
 /* The work counted so far, charged to the running fiber's fuel (lamassu_internal.h). A budget it
- * spends is left at 1, where the dispatch loop throws at its next instruction; nothing is thrown
- * here, as the work is done. Outside a run, or with no budget, it is dropped. */
+ * spends is left at 1, where the dispatch loop throws at its next instruction, and until then
+ * (the rest of the native this work is in) the allocator refuses; nothing is thrown here, as the
+ * work is done. Outside a run, or with no budget, it is dropped. */
 void js_work_settle(void) {
     JsContext *ctx = js_running_ctx;
     uint64_t n = js_work_debt / JS_WORK_PER_FUEL;
@@ -5620,15 +5740,34 @@ void js_work_settle(void) {
     uint64_t *fuel = ctx->fiber ? &ctx->fiber->fuel : &ctx->fuel_left;
     if (fuel_charge(ctx, fuel, n))
         return;
-    if (*fuel + ctx->fuel_rest > 1) { /* spent here: the dispatch loop throws at its next
-                                       * instruction, and until then (the rest of the native this
-                                       * work is in) the allocator refuses. Already at 1, the
-                                       * budget's error is on its way (this is the unwinding's
-                                       * own work) and nothing is refused. */
-        *fuel = 1;
-        ctx->fuel_rest = 0;
-        ctx->work_spent = true;
-    }
+    if (budget_raised(ctx, fuel))
+        return;
+    /* A native entered on the budget's last unit is spent here as any other is: it used to be
+     * taken for the unwinding (the fuel reads 1 in both), so nothing was refused and the native
+     * ran to its end, half a second of String.prototype.repeat on one unit of fuel. */
+    *fuel = 1;
+    ctx->fuel_rest = 0;
+    ctx->work_spent = true;
+}
+
+/* Would BYTES more of work spend the budget? Then it is spent now, as js_work_settle spends it,
+ * and the caller (the allocator, for a block of JS_WORK_SETTLE bytes or more) does not make the
+ * block: a block is charged when it is made, and the one whose charge spent the budget used to
+ * be made and filled first, 64M units of `s + s` on the last unit of fuel. Smaller blocks are
+ * not asked about: the one that spends the budget is made, and is the last. */
+bool js_work_refuse(uint64_t bytes) {
+    JsContext *ctx = js_running_ctx;
+    if (!ctx || !ctx->fuel)
+        return false;
+    uint64_t *fuel = ctx->fiber ? &ctx->fiber->fuel : &ctx->fuel_left;
+    if (budget_raised(ctx, fuel))
+        return false;
+    if (*fuel + ctx->fuel_rest > (js_work_debt + bytes) / JS_WORK_PER_FUEL)
+        return false;
+    *fuel = 1;
+    ctx->fuel_rest = 0;
+    ctx->work_spent = true;
+    return true;
 }
 
 /* N instructions' worth of a native's own work at once (a BigInt's digits, a normalization):

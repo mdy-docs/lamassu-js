@@ -129,8 +129,10 @@ startup gives the whole process one budget, not one per request.
 **Bound wall-clock.** Fuel counts instructions, and what a builtin does inside one is
 counted with it, at about the time it takes (an instruction is about 2.5 ns): the work
 debt in `lamassu_internal.h` (`js_work`, settled into the running fiber's fuel) takes every
-allocation, a new string's hashing, and the loops that compare, scan or move without
-allocating; `js_native_charge_n` charges, a batch at a time with the interrupt read between,
+allocation, a new string's hashing, the loops that compare, scan or move without
+allocating, and each function of the script's that a native or the host calls (`JS_WORK_ENTER`,
+22 units: the fiber set up and the loop entered for it, so a callback run per element costs
+what it takes); `js_native_charge_n` charges, a batch at a time with the interrupt read between,
 the work a single call cannot bound by its data: string search (Two-Way, linear in the haystack, a 64M-unit one is still many steps),
 `sort`'s comparisons, regexp steps (the step budget is no more than the fuel left buys, and
 the engine polls the interrupt), BigInt multiplication, division, `**`, parsing and printing,
@@ -138,10 +140,19 @@ and `normalize`. A literal's BigInt parse falls on the budget armed when the sou
 and stopping it is a compile error (`SyntaxError: execution budget exhausted`). A budget
 spent in the middle of a native (`JsContext.work_spent`, set by `js_work_settle`) makes the
 allocator refuse the run's guest allocations, as `heap_limit` does, so a native that allocates
-as it goes stops at its next allocation; the fiber's throw (`on_error`, and the error return
-after it) turns whatever the native reported into the budget's error, and the refusal ends
-there, at the end of the run, or when the budget is re-armed. What a call can still do past
-the budget is the work between two allocations, or one large copy. Arm a timer and call `js_vm_interrupt`, which
+as it goes stops at its next allocation, and a block the budget left cannot pay for is refused
+before it is made. The loops that do not allocate count a piece at a time (4096 steps:
+`js_work_step`) and stop when a piece spends the budget: a scan, a comparison, a number read
+from a string, a walk up a prototype chain. What would leave a value half changed is counted
+before it is done and not done when the budget cannot pay (`js_work_ahead`): an array's
+elements moved by `shift`, `splice`, `reverse` or `copyWithin`, a Map's deleted entries
+squeezed out, its iterators moved by `clear`. The fiber's throw (`on_error`, and the error
+return after it) turns whatever the native reported into the budget's error, and the refusal
+ends there, at the end of the run, or when the budget is re-armed. What a call can still do
+past the budget is one piece, some tens of microseconds, and a collection that falls due
+(the collector's time is paid for by the allocations that bring it on, not as it runs).
+`test/test_work.c` holds every builtin to both halves of this: its fuel grows with its time
+at ten times the size, and a budget too small for the call stops it. Arm a timer and call `js_vm_interrupt`, which
 is safe from another thread or a signal handler and stops the run at the next
 dispatch. Keep an outer kill as well if the deadline is hard rather than
 best-effort: the interrupt is read between instructions, so a builtin already

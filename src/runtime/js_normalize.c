@@ -137,9 +137,13 @@ JsString *js_normalize(JsContext *ctx, JsString *s, int form) {
     bool compat = form == JS_NF_NFKC || form == JS_NF_NFKD;
     /* quick check: nothing below U+00A0 changes in any form, nothing below U+0300 in NFC */
     uint16_t limit = form == JS_NF_NFC ? 0x300 : 0xA0;
-    uint32_t i = 0;
-    while (i < s->length && s->units[i] < limit)
+    uint32_t i = 0, steps = 0;
+    while (i < s->length && s->units[i] < limit) {
         i++;
+        if (js_work_step(&steps, JS_WORK_UNIT)) /* the look is work too, and stops where it spends the budget */
+            return NULL;
+    }
+    js_work((uint64_t)steps * JS_WORK_UNIT);
     if (i == s->length)
         return s;
     CpBuf b = {vm, NULL, 0, 0};
