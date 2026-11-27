@@ -21,17 +21,15 @@
 #include "regexp.h"
 
 /*
- * Cap on live compiled patterns per VM. A Program is a small header over
- * buffers sized to the pattern (see regexp.h), all of it through the VM
- * allocator, so heap_limit accounting sees it; this cap is defense-in-depth
- * on top for hosts that run with an unlimited heap.
- *
- * It was 64, sized when a Program embedded its instruction array and ran to
- * ~1.8 MB, and became 4096 when it was a 21 KB struct: a guest that holds
- * that many is a grammar, not an attack — highlight.js keeps several hundred
- * alive across its 37 languages, which is what raised it.
+ * A VM may hold as many compiled patterns as its heap has room for, as in V8.
+ * A Program is a small header over buffers sized to the pattern (see
+ * regexp.h), all of it through the VM allocator, as is what a pattern keeps
+ * between matches, so heap_limit accounting sees a regexp as it sees any
+ * other object. There was a count of its own once (64 live patterns when a
+ * Program embedded its instruction array and ran to ~1.8 MB, then 4096 when
+ * it was a 21 KB struct), which refused a script nothing the heap limit does
+ * not, and nothing at all where the host set none.
  */
-#define JS_REGEXP_MAX_LIVE 4096
 
 /*
  * Per-match-call step budget handed to the engine
@@ -47,7 +45,10 @@
 /* What a step costs in fuel. A step on a path that goes on takes 5 to 6 ns, and one that saves
  * a choice, or ends a path and takes the last choice up again, 10 to 12 (an instruction is about
  * 2.6): what a match spends is charged to the budget, and no match may spend more than the
- * budget has left. */
+ * budget has left. A greedy quantifier over one literal or one class is a run (baru-re 0.8.0),
+ * which counts a step for each repetition it takes and each it gives back: 3.5 to 5 ns taken (10
+ * for \p{L}) and about 6 given back, so [a-z]+ over a long subject is charged up to three times
+ * its time, where the loop it was took four steps a repetition and was charged twice. */
 #define JS_REGEXP_STEP_FUEL 4u
 /* and what entering the engine at a start position costs beyond its steps, and a match's own
  * setting up */
@@ -55,9 +56,10 @@
 #define JS_REGEXP_CALL_FUEL 12u
 /* A pattern keeps its match context from one match to the next, and a context keeps the backtrack
  * stack its deepest match grew (the engine lets it reach 64 MB, V8's bound for its own; a match
- * that needs more throws V8's RangeError). One left larger than this is freed when its match is
- * done, as V8 frees its stack, so that one long subject does not hold memory for as long as the
- * pattern lives. */
+ * that needs more throws V8's RangeError: a loop over a group some hundreds of thousands of
+ * repetitions deep, a run needing one entry however long). One left larger than this is freed
+ * when its match is done, as V8 frees its stack, so that one long subject does not hold memory
+ * for as long as the pattern lives. */
 #define JS_REGEXP_KEEP_STACK ((size_t)1 << 20)
 
 typedef struct JsRegExp {
@@ -77,7 +79,8 @@ typedef struct JsRegExp {
      * engine documents. NULL until the first match, and dropped again if a
      * match ever reports exhaustion — that flag also covers a match-time OOM,
      * after which baru-re says the context must never enter the VM again.
-     * Bounded by JS_REGEXP_MAX_LIVE.
+     * Counted against the heap as it grows, and given back past
+     * JS_REGEXP_KEEP_STACK.
      */
     VMContext *vctx;
     Program prog;     /* embedded compiled pattern: a header, its buffers are the engine's (see regexp.h) */
@@ -90,7 +93,8 @@ static inline bool js_regexp_is(JsValue v) {
 /*
  * Compiles pattern+flags into a fresh regexp object. Returns undefined with
  * *err set (static message, "Kind: detail" shape) on bad flags, compile
- * error, the live-pattern cap, or OOM. The caller must keep the pattern and
+ * error, or OOM (after a collection, when the heap limit refused the
+ * pattern's buffers). The caller must keep the pattern and
  * flag unit buffers alive across the call (cell allocation is a GC safe
  * point).
  */
@@ -111,14 +115,14 @@ JsValue js_regexp_error(JsContext *ctx, const char *err, const uint16_t *pat, ui
 const char *js_regexp_validate(JsVm *vm, const uint16_t *pat, uint32_t pat_len,
                                const uint16_t *flags, uint32_t flags_len);
 
-/* GC hooks (js_gc.c). Release frees the engine-owned class string buffers,
- * decrements the live count, and returns the true cell size. */
 /* RegExp.prototype's accessors and the RegExp constructor's legacy statics (RegExp.$1,
  * lastMatch, input, ...: the JS_REGEXP_LEGACY_COUNT names V8 has), for js_accessor_call: ID a
  * JsAccessorId of theirs. js_regexp_legacy_name is the name of the legacy static numbered IDX. */
 bool js_regexp_accessor(JsContext *ctx, unsigned id, JsValue recv, JsValue arg, JsValue *out);
 const char *js_regexp_legacy_name(int idx);
 
+/* GC hooks (js_gc.c). Release frees what the engine owns (the program's buffers, the kept
+ * match context) and returns the true cell size. */
 void   js_regexp_mark(JsVm *vm, JsObject *o);
 size_t js_regexp_release(JsVm *vm, JsObject *o);
 

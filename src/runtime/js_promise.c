@@ -110,6 +110,7 @@ static void job_recycle(JsVm *vm, JsJob *job) {
 
 void js_gc_mark_jobs(JsVm *vm) {
     for (JsJob *j = vm->jobs_head; j; j = j->next) {
+        vm->gc_visits += 6;
         js_gc_mark_value(vm, j->value);
         js_gc_mark_value(vm, j->on_fulfilled);
         js_gc_mark_value(vm, j->on_rejected);
@@ -122,6 +123,7 @@ void js_gc_mark_jobs(JsVm *vm) {
     }
     /* the running-job stack: every job with a handler still on the C stack */
     for (JsJob *j = vm->running_job; j; j = j->next) {
+        vm->gc_visits += 6;
         js_gc_mark_value(vm, j->value);
         js_gc_mark_value(vm, j->on_fulfilled);
         js_gc_mark_value(vm, j->on_rejected);

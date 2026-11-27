@@ -90,9 +90,17 @@ grown in the middle of it, where a refusal could not have been reported.
 A block that grows is refused at the limit without a collection. Collections
 start where cells are made (the safe points of the rooting contract, the ones
 `gc_stress` exercises), and under a limit the collector paces itself by the
-room left, so that garbage does not stand in a buffer's way for long. The cost
-is that a single buffer wanting more than about half of the free room can be
-refused while garbage that would have made room for it is still uncollected.
+room left: the next collection comes when half of what was free after the last
+one has been used, however little that is, so that garbage does not stand in a
+buffer's way for long, and a refusal asks for a collection at the next safe
+point whatever the pacing says. The cost is that a single buffer wanting more
+than about half of the free room can be refused while garbage that would have
+made room for it is still uncollected (the script sees `Error: out of memory`,
+and finds the room there if it tries again), and that a script working in the
+last of its heap collects every few allocations. That is its own to pay: each
+collection charges what it marked to the running budget (see *Bound
+wall-clock*). A host that sets a heap limit and no fuel has no such stop, and
+such a script runs slowly where it used to be refused early.
 Individual operations have their own ceilings:
 `JS_MAX_STRING_UNITS` for anything that builds a string (enforced in
 `js_string_cell_new` and `js_concat_cells`, so no string cell can exceed it, and
@@ -103,8 +111,17 @@ in each builder's buffer, so none allocates past it before failing),
 explicit step budget proportional to subject length rather than by construction.
 Catastrophic patterns like `/(a+)+$/` raise a catchable `RangeError` instead of
 hanging. Bounded quantifiers compile to counter loops, so `/a{1000000}/` is a
-few instructions, and pattern nesting depth, program size, and live compiled
-patterns are all capped.
+few instructions, and pattern nesting depth and program size are capped. A
+compiled pattern, and what it keeps between matches, is the VM's memory, so the
+patterns a script holds are bounded by `heap_limit` as its objects are, and by
+nothing else. The backtrack stack is that memory too, and has a bound of its
+own, 64 MB, which is V8's for its stack: a match that needs more throws
+`RangeError: Maximum call stack size exceeded`, as V8's does. A greedy
+quantifier over one literal or one class (`[a-z]+`, `.*`, `\w{3,}`) saves one
+entry however far it runs, so it goes as far as the subject does; a loop over a
+group, a capture or a longer body saves an entry a repetition and meets the
+bound some hundreds of thousands of repetitions in, sooner than V8 where V8
+needs no stack for a body of fixed length (`/^(?:[a-z][a-z])+$/`).
 
 ## What the host must do
 
@@ -130,9 +147,14 @@ startup gives the whole process one budget, not one per request.
 counted with it, at about the time it takes (an instruction is about 2.5 ns): the work
 debt in `lamassu_internal.h` (`js_work`, settled into the running fiber's fuel) takes every
 allocation, a new string's hashing, the loops that compare, scan or move without
-allocating, and each function of the script's that a native or the host calls (`JS_WORK_ENTER`,
+allocating, each native entered (`JS_WORK_NATIVE`: the call's record and the reading of its
+arguments, about 10 ns that the instruction calling it does not pay), each function of the script's that a native or the host calls (`JS_WORK_ENTER`,
 22 units: the fiber set up and the loop entered for it, so a callback run per element costs
-what it takes); `js_native_charge_n` charges, a batch at a time with the interrupt read between,
+what it takes), a key hashed for a `WeakMap` or `WeakSet`, each slot a hash table's lookup or
+insertion passes beyond its key's own (`JS_WORK_PROBE`: next to nothing for keys that spread, the
+whole of the walk for keys chosen to share a hash), and each collection, which charges
+when it is done what it found live (`JS_WORK_MARK` a cell, `JS_WORK_TRACE` one with parts,
+`JS_WORK_SLOT` a slot it went along); `js_native_charge_n` charges, a batch at a time with the interrupt read between,
 the work a single call cannot bound by its data: string search (Two-Way, linear in the haystack, a 64M-unit one is still many steps),
 `sort`'s comparisons, regexp steps (the step budget is no more than the fuel left buys, and
 the engine polls the interrupt), BigInt multiplication, division, `**`, parsing and printing,
@@ -149,8 +171,16 @@ elements moved by `shift`, `splice`, `reverse` or `copyWithin`, a Map's deleted 
 squeezed out, its iterators moved by `clear`. The fiber's throw (`on_error`, and the error
 return after it) turns whatever the native reported into the budget's error, and the refusal
 ends there, at the end of the run, or when the budget is re-armed. What a call can still do
-past the budget is one piece, some tens of microseconds, and a collection that falls due
-(the collector's time is paid for by the allocations that bring it on, not as it runs).
+past the budget is one piece, some tens of microseconds, and a collection that falls due:
+a collection is not interrupted, so what it marks is charged after it, and a budget it spends
+refuses the allocation that follows. An allocation pays for the allocator and the sweep
+(`JS_WORK_ALLOC`), no longer for a share of the marking, which a heap held near its limit did
+again and again for a twentieth of its time. So the fuel a script is charged depends on when
+its collections fall and what is live then: on `heap_limit`, the first threshold, the memory
+host objects report and the collections the host asks for, as well as on the script; and, by
+the slots its lookups pass, on where its keys and the names it uses stand in the tables, which
+`rng_seed` moves for strings. It is the same from run to run of one script in a VM set up the
+same way.
 `test/test_work.c` holds every builtin to both halves of this: its fuel grows with its time
 at ten times the size, and a budget too small for the call stops it. Arm a timer and call `js_vm_interrupt`, which
 is safe from another thread or a signal handler and stops the run at the next
@@ -220,7 +250,33 @@ still be compensating for them:
   its cap freed the array while its elements were being allocated, and a string
   being interned went the same way when the atom table grew. A guest could pick
   the moment by filling the heap. Collections now start only where cells are
-  made.
+  made; a block refused at the limit asks for one there (`JsVm.gc_wanted`).
+- The collector's marking is charged to the budget by the collection that does
+  it. It used to be averaged into every allocation's charge, which was right
+  for a heap that grows and wrong by twenty times for one held at seven
+  eighths of its limit, where the collector goes over the same live cells for
+  every thirty-second of the limit allocated: a script could keep its heap
+  there and buy collector time for almost nothing.
+- A weak map's values are found in one pass of the trace. The collector used
+  to go over every weak entry again each time a pass found a new key live, so
+  a chain of n entries each holding the next one's key cost n passes: 40,000
+  links were 20 seconds in one collection, uncharged and uninterruptible, and
+  are 80 ms.
+- A Map's or Set's hash of a number or an object is mixed before it picks a
+  slot (MurmurHash3's 64-bit finalizer), so keys that fell into one chain as
+  they came (multiples of the table size, objects allocated in a row, and
+  under a mix of one multiply the integers themselves at some table sizes) no
+  longer do: n keys of any of those kinds stand under one slot from home on
+  average, as under a random function.
+- The slots a hash table's probe passes are charged (`js_work_probes`), in a
+  Map or Set, an object's properties and the table of interned strings. Keys
+  *chosen* to share a hash still do: the number mix runs backwards as easily
+  as forwards, and a string's hash is FNV-1a over its units, the same in every
+  VM unless the host sets `rng_seed`. Each such key is found behind every one
+  before it, n of them in n squared over two slots that nothing paid for:
+  40,000 numbers put in a Map and looked up were 2.6 seconds where 40,000
+  ordinary ones are 12 ms, on the same fuel. They take as long now, and pay
+  for it, so the budget stops them (`test_work`'s `squares`).
 - `heap_limit` caps the bytes held from the allocator (`js_vm_held_bytes`), not
   the bytes requested (`js_vm_allocated_bytes`): small blocks are pooled, and
   the pool's pages count whole. A VM and its first context hold about 217 KB

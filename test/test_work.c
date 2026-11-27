@@ -126,6 +126,11 @@ static Measure measure(const Case *c, uint32_t n, bool spend) {
     m.time = UINT64_MAX;
     for (int i = 0; i < 3; i++) {
         JsValue r;
+        /* A collection is charged to the call it falls in, for what it marks, so what a call
+         * costs depends on the heap it starts from: each starts from one just collected, the
+         * calls below too, and the collections a call is charged are the ones its own
+         * allocations bring. */
+        js_gc_collect(vm);
         js_context_set_fuel(ctx, AMPLE);
         uint64_t t0 = now_ns();
         bool ok = js_call(ctx, g_kept, js_undefined(), NULL, 0, &r);
@@ -155,11 +160,7 @@ static Measure measure(const Case *c, uint32_t n, bool spend) {
             uint64_t best = UINT64_MAX;
             for (int rep = 0; rep < 3; rep++) { /* the shortest of up to three: the machine has other work */
                 JsValue r;
-                /* The garbage of the calls before is collected first: a collection that falls
-                 * due inside this call is their work, paid for by their allocations, and over a
-                 * heap of millions of elements it was all of the 5 ms such a call ran past a
-                 * budget of one unit. What is timed is what the call itself does. */
-                js_gc_collect(vm);
+                js_gc_collect(vm); /* as the calls that were measured */
                 js_context_set_fuel(ctx, k);
                 uint64_t t0 = now_ns();
                 bool ok = js_call(ctx, g_kept, js_undefined(), NULL, 0, &r);
@@ -191,7 +192,8 @@ done:
     return m;
 }
 
-static void check(const Case *c) {
+/* SQUARE: the case's work is the square of its size, and so must its fuel be */
+static void check(const Case *c, bool square) {
     Measure a = measure(c, c->n, false);
     Measure b = measure(c, c->n * 10, true);
     checks_run += 3;
@@ -202,6 +204,10 @@ static void check(const Case *c) {
     /* A case whose time does not grow has nothing to charge for: what it does is not in
      * proportion to its input after all (a string's hash is kept, a frozen object knows it). */
     bool grows = b.cost >= a.cost * 5 || b.time < 20000u || b.time < a.time * 3;
+    /* Fuel that grew with the size where the work grew with its square passes that (ten times
+     * the size is ten times the instructions): these are held to the square, whatever the time */
+    if (square)
+        grows = b.cost >= a.cost * 50;
     bool stops = b.over <= b.time / 8 + 1000000u;
     if (!grows)
         checks_failed++;
@@ -217,6 +223,24 @@ static void check(const Case *c) {
 }
 
 #define STR "const s = 'x'.repeat($N), s2 = 'x'.repeat($N), y = s + 'y';"
+/* Keys chosen to share a hash, which a script can do: the hashes are fixed functions of the
+ * keys. Numbers whose bits js_bits_hash (js_valindex.h) takes to one value, by running it
+ * backwards (each shift-xor is its own inverse, each multiplier has one, and the bits are a
+ * double's); and
+ * strings with one FNV-1a hash under the seed a VM has unless its host gives one, twelve pairs
+ * of two units that leave the hash they start from the same, a string for each choice among
+ * them. Every one lands on the same slot of any table and is found behind all those before it. */
+#define SAME_NUMS "const ks = []; { const M = (1n << 64n) - 1n, u = (x) => x ^ x >> 33n;" \
+    " for (let j = 1n; ks.length < $N; j++) {" \
+    " const b = u(u(u(j << 32n | 0x12345678n) * 0x9cb4b2f8129337dbn & M) * 0x4f74430c22a54005n & M)," \
+    " e = Number(b >> 52n & 0x7ffn); if (e > 0 && e < 2047) ks.push((b >> 63n ? -1 : 1) *" \
+    " (Number(b & 0xfffffffffffffn) / 4503599627370496 + 1) * 2 ** (e - 1023)); } }"
+#define SAME_STRS "const ks = []; { const P = 16777619, prs = []; let h = 2166136261 | 0;" \
+    " while (prs.length < 12) { const seen = new Map(); for (let a = 0x4e00;; a++) {" \
+    " const x = Math.imul(h ^ a, P), b = seen.get(x >>> 16); if (b !== undefined) { const y = Math.imul(h ^ b, P);" \
+    " prs.push([String.fromCharCode(a, 0x61), String.fromCharCode(b, 0x61 ^ (x ^ y) & 0xffff)]);" \
+    " h = Math.imul(x ^ 0x61, P); break; } seen.set(x >>> 16, a); } }" \
+    " for (let i = 0; i < $N; i++) { let s = ''; for (let k = 0; k < 12; k++) s += prs[k][i >> k & 1]; ks.push(s); } }"
 #define SPACES "const sp = ' '.repeat($N), spx = sp + 'x' + sp;"
 #define DIGITS "const d = '1'.repeat($N), dd = '0.' + d, hx = '0x' + d;"
 #define NUMS "const a = []; for (let k = 0; k < $N; k++) a.push(k);"
@@ -462,9 +486,33 @@ static const Case cases[] = {
     {SET, "st.isSupersetOf(st);", 20000},
     {SET, "st.isDisjointFrom(new Set([-1]));", 20000},
     {SET, "st.isDisjointFrom(s3);", 20000},
+    /* keys that hash by their bits: objects (addresses a cell apart), integers a power of two
+     * apart, BigInts that differ only above their low digit. Unmixed, these fell into a few
+     * runs of the table and a lookup walked them. */
+    {"let v; const m = new Map(), ks = []; for (let k = 0; k < $N; k++) { const o = {}; ks.push(o); m.set(o, k); }",
+     "for (let k = 0; k < $N; k++) v = m.get(ks[k]);", 20000},
+    {"let v; const m = new Map(), ks = []; for (let k = 0; k < $N; k++) { const o = {}; ks.push(o); m.set(o, k); }",
+     "for (let k = 0; k < $N; k++) { m.delete(ks[k]); m.set(ks[k], k); }", 20000},
+    {"let v; const m = new Map(); for (let k = 0; k < $N; k++) m.set(k * 65536, k);",
+     "for (let k = 0; k < $N; k++) v = m.get(k * 65536);", 20000},
+    {"let v; const st = new Set(), ks = []; for (let k = 0; k < $N; k++) { const b = BigInt(k) << 64n; ks.push(b); st.add(b); }",
+     "for (let k = 0; k < $N; k++) v = st.has(ks[k]);", 20000},
     /* weak tables */
     {"const w = new WeakMap(), ks = []; for (let k = 0; k < $N; k++) { const o = {}; ks.push(o); w.set(o, k); }",
      "for (let k = 0; k < 64; k++) { w.delete(ks[k]); w.set(ks[k], k); }", 20000},
+    {"let v; const w = new WeakMap(), ks = []; for (let k = 0; k < $N; k++) { const o = {}; ks.push(o); w.set(o, k); }",
+     "for (let k = 0; k < $N; k++) v = w.get(ks[k]);", 20000},
+    {"let v; const w = new WeakMap(), ks = []; for (let k = 0; k < $N; k++) { const o = {}; ks.push(o); w.set(o, k); }",
+     "for (let k = 0; k < $N; k++) { w.delete(ks[k]); w.set(ks[k], k); }", 20000},
+    {"let v; const w = new WeakSet(), ks = []; for (let k = 0; k < $N; k++) { const o = {}; ks.push(o); w.add(o); }",
+     "for (let k = 0; k < $N; k++) { w.delete(ks[k]); w.add(ks[k]); }", 20000},
+    /* A chain through a weak map, each key held only by the entry before it and the entries in
+     * the order that settles one link for each pass over them: the collections that fall in the
+     * loop take time in proportion to the chain (a pass a link made one collection of 40,000
+     * links four seconds, which no budget stops). */
+    {"let v; const w = new WeakMap(), ks = [{}]; for (let k = 1; k < $N; k++) ks.push({});"
+     " for (let k = $N - 2; k >= 0; k--) w.set(ks[k], ks[k + 1]); const head = ks[0]; ks.length = 0;",
+     "for (let k = 0; k < $N; k++) v = { k };", 4000},
     {"const f = new FinalizationRegistry(() => {}), ks = [], tok = {}; for (let k = 0; k < $N; k++) { const o = {}; ks.push(o); f.register(o, k, o); }",
      "f.unregister(tok); ks.length;", 20000},
     /* registrations whose targets die as they are made, all under one token: unregistering takes
@@ -489,7 +537,153 @@ static const Case cases[] = {
     {"let v; const a = [];", "a.length = 0; for (let k = 0; k < $N; k++) a[k] = [k, k, k];", 100000},
     {"let v; const a = [];", "a.length = 0; for (let k = 0; k < $N; k++) a[k] = 'a' + k;", 100000},
     {"let v = null;", "v = null; for (let k = 0; k < $N; k++) v = { next: v };", 100000},
+    /* Natives called in a loop, which is where JS_WORK_NATIVE is read off: the row to set them
+     * against is the loop with nothing made, above. What a native does beyond being entered is
+     * its own to charge; these do next to nothing. */
+    {"let v;", "for (let k = 0; k < $N; k++) v = Math.abs(k);", 100000},
+    {"let v;", "for (let k = 0; k < $N; k++) v = Math.max(k, 1);", 100000},
+    {"let v;", "for (let k = 0; k < $N; k++) v = Number.isInteger(k);", 100000},
+    {"let v; const s = 'abc';", "for (let k = 0; k < $N; k++) v = s.charCodeAt(1);", 100000},
+    {"let v; const a = [1, 2, 3];", "for (let k = 0; k < $N; k++) v = Array.isArray(a);", 100000},
+    {"let v; const o = { x: 1 };", "for (let k = 0; k < $N; k++) v = o.hasOwnProperty('x');", 100000},
+    {"let v; const m = new Map([[1, 1]]);", "for (let k = 0; k < $N; k++) v = m.get(1);", 100000},
+    {"let v; const m = new Map([[1, 1]]);", "for (let k = 0; k < $N; k++) v = m.has(k);", 100000},
+    {"let v; const m = new Set([1]);", "for (let k = 0; k < $N; k++) v = m.has(1);", 100000},
+    {"let v; const w = new WeakMap(), o = {}; w.set(o, 1);", "for (let k = 0; k < $N; k++) v = w.get(o);", 100000},
+    {"let v; const a = [1];", "for (let k = 0; k < $N; k++) { a.push(k); v = a.pop(); }", 100000},
+    {"let v; const f = Math.abs;", "for (let k = 0; k < $N; k++) v = f(k);", 100000},
+    {"let v;", "for (let k = 0; k < $N; k++) v = new Date(k);", 100000},
+    {"let v;", "for (let k = 0; k < $N; k++) v = Object.is(k, v);", 100000},
 };
+
+/* ---- collections are charged to the budget they fall in ----
+ *
+ * A heap held near its limit is collected again and again, each time over the same live cells:
+ * the allocation that brings a collection there costs many times what it does in an empty heap,
+ * and is charged so (JS_WORK_MARK). The same loop is run in a heap with nothing else in it and
+ * in one filled to seven eighths of its limit. */
+
+#define LIMIT_SRC \
+    "const held = []; let v;" \
+    "keep((n) => { if (n) { for (let k = 0; k < n; k++) held.push({ x: k }); return held.length; }" \
+    " for (let k = 0; k < 200000; k++) v = { k }; return 0; });"
+
+typedef struct {
+    bool ok;
+    uint64_t fuel, ns;   /* the loop on an ample budget */
+    bool stopped;        /* on the budget SHORT, it ended with the budget's error */
+    uint64_t short_ns;
+} Limited;
+
+static Limited limited(size_t limit, bool fill, uint64_t short_budget) {
+    Limited m = {0};
+    JsVmConfig cfg = {.heap_limit = limit};
+    JsVm *vm = js_vm_new(&cfg);
+    JsContext *ctx = js_context_new(vm);
+    static const uint16_t n_keep[] = {'k', 'e', 'e', 'p'};
+    js_register_native(ctx, n_keep, 4, native_keep, NULL);
+    g_kept = js_undefined();
+    js_gc_protect(vm, &g_kept);
+    size_t len = strlen(LIMIT_SRC);
+    uint16_t *u = malloc(len * sizeof *u);
+    for (size_t i = 0; i < len; i++)
+        u[i] = (uint16_t)(unsigned char)LIMIT_SRC[i];
+    const char *em = NULL;
+    uint32_t ep;
+    JsValue fn = js_compile_module(ctx, u, len, &em, &ep);
+    free(u);
+    JsValue p = js_undefined(), r, arg;
+    js_gc_protect(vm, &fn);
+    js_gc_protect(vm, &p);
+    if (js_is_function(fn)) {
+        p = js_run_module(ctx, fn);
+        js_run_jobs(ctx);
+    }
+    if (!js_is_function(g_kept))
+        goto done;
+    arg = js_number(1000);
+    while (fill && js_vm_held_bytes(vm) < limit - limit / 8)
+        if (!js_call(ctx, g_kept, js_undefined(), &arg, 1, &r))
+            goto done;
+    arg = js_number(0);
+    m.ns = UINT64_MAX;
+    for (int i = 0; i < 3; i++) {
+        js_gc_collect(vm);
+        js_context_set_fuel(ctx, AMPLE);
+        uint64_t t0 = now_ns();
+        bool ok = js_call(ctx, g_kept, js_undefined(), &arg, 1, &r);
+        uint64_t dt = now_ns() - t0;
+        if (!ok)
+            goto done;
+        m.fuel = AMPLE - js_fuel_remaining(ctx);
+        if (dt < m.ns)
+            m.ns = dt;
+    }
+    if (short_budget) {
+        js_gc_collect(vm);
+        js_context_set_fuel(ctx, short_budget);
+        uint64_t t0 = now_ns();
+        bool ok = js_call(ctx, g_kept, js_undefined(), &arg, 1, &r);
+        m.short_ns = now_ns() - t0;
+        m.stopped = !ok && js_error_cause(ctx, r) == JS_CAUSE_BUDGET;
+        js_context_set_fuel(ctx, 0);
+    }
+    m.ok = true;
+done:
+    js_gc_unprotect(vm, &p);
+    js_gc_unprotect(vm, &fn);
+    js_gc_unprotect(vm, &g_kept);
+    js_vm_free(vm);
+    return m;
+}
+
+static const Case squares[] = {
+    /* Keys chosen to share a hash: each is found behind every one before it, so n of them are
+     * n squared over two slots passed, which is charged a slot at a time (JS_WORK_PROBE). Nothing
+     * was: 40,000 such numbers took a Map 2.6 s on the fuel of 14 ms, and 6,667 such strings an
+     * object 170 ms on that of 1. A Map's or Set's index, an object's properties and the table
+     * of interned strings behind them. */
+    {SAME_NUMS, "const m = new Map(); for (let k = 0; k < $N; k++) m.set(ks[k], k);", 300},
+    {SAME_NUMS " let v; const m = new Map(); for (let k = 0; k < $N; k++) m.set(ks[k], k);",
+     "for (let k = 0; k < $N; k++) v = m.has(ks[k]);", 300},
+    {SAME_NUMS, "const st = new Set(ks); for (let k = 0; k < $N; k++) st.delete(ks[k]);", 300},
+    {SAME_STRS, "const m = new Map(); for (let k = 0; k < $N; k++) m.set(ks[k], k);", 300},
+    {SAME_STRS, "const o = {}; for (let k = 0; k < $N; k++) o[ks[k]] = k;", 300},
+    {SAME_STRS " let v; const o = {}; for (let k = 0; k < $N; k++) o[ks[k]] = k;",
+     "for (let k = 0; k < $N; k++) v = o[ks[k]];", 300},
+    {SAME_STRS, "const o = Object.fromEntries(ks.map((k) => [k, 1])); Object.keys(o);", 300},
+};
+
+static void check_collections(void) {
+    const size_t limit = (size_t)16 << 20;
+    Limited empty = limited(limit, false, 0);
+    Limited full = limited(limit, true, empty.fuel);
+    Limited again = limited(limit, true, 0);
+    checks_run += 5;
+    if (!empty.ok || !full.ok || !again.ok) {
+        checks_failed += 5;
+        fprintf(stderr, "FAIL: the heap limit case does not run\n");
+        return;
+    }
+    double r_empty = (double)empty.ns / (double)empty.fuel, r_full = (double)full.ns / (double)full.fuel;
+    /* the loop costs more where its collections have a heap to mark */
+    bool charged = full.fuel >= empty.fuel + empty.fuel / 2;
+    /* and what it is charged there buys no more time than elsewhere, with room: the flat charge
+     * an allocation had bought four to ten times as much */
+    bool rate = r_full <= 2.5 * r_empty;
+    /* the budget that pays for the loop in the empty heap stops it in the full one, in its share
+     * of the time (and a collection it was in the middle of) */
+    bool stops = full.stopped;
+    bool in_time = full.short_ns <= (uint64_t)((double)full.ns * (2.0 * (double)empty.fuel / (double)full.fuel + 0.125)) + 5000000u;
+    /* and the charge is the same in a VM set up the same way */
+    bool same = again.fuel == full.fuel;
+    checks_failed += !charged + !rate + !stops + !in_time + !same;
+    if (table || !charged || !rate || !stops || !in_time || !same)
+        fprintf(stderr, "%s a loop of 200,000 objects under a 16 MB limit: %" PRIu64 " units, %.2f ns/unit in an empty heap;"
+                " %" PRIu64 " units, %.2f ns/unit in one seven eighths full (again %" PRIu64 "); on the empty heap's budget it %s after %.1f ms of %.1f\n",
+                charged && rate && stops && in_time && same ? "    " : "FAIL", empty.fuel, r_empty, full.fuel, r_full, again.fuel,
+                full.stopped ? "stopped" : "did not stop", (double)full.short_ns / 1e6, (double)full.ns / 1e6);
+}
 
 int main(void) {
     table = getenv("WORK_TABLE") != NULL;
@@ -498,7 +692,12 @@ int main(void) {
         fprintf(stderr, "%-70s %9s %10s %6s %12s %15s\n", "", "fuel at N", "at 10 N", "", "time at 10 N", "");
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
         if (!only || strstr(cases[i].op, only) || strstr(cases[i].setup, only))
-            check(&cases[i]);
+            check(&cases[i], false);
+    for (size_t i = 0; i < sizeof squares / sizeof squares[0]; i++)
+        if (!only || strstr(squares[i].op, only) || strstr(squares[i].setup, only))
+            check(&squares[i], true);
+    if (!only || strstr("heap limit", only))
+        check_collections();
     if (checks_failed) {
         fprintf(stderr, "%d of %d work checks FAILED\n", checks_failed, checks_run);
         return 1;

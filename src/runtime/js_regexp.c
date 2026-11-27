@@ -164,8 +164,12 @@ const char *js_regexp_validate(JsVm *vm, const uint16_t *pat, uint32_t pat_len,
     if (pat_len)
         memcpy(pbuf, pat, (size_t)pat_len * sizeof(uint16_t));
     pbuf[pat_len] = 0;
+    re_alloc_failed = false;
     compile_into(prog, pbuf, mask);
-    const char *err = prog->error; /* engine errors are static literals */
+    /* engine errors are static literals; one of them is its own for no memory, which is the
+     * heap's refusal and reads as every other one does */
+    const char *err = prog->error ? re_alloc_failed ? "out of memory" : prog->error : NULL;
+    re_alloc_failed = false;
     program_release(prog);
     js_realloc_raw(vm, pbuf, ((size_t)pat_len + 1) * sizeof(uint16_t), 0);
     js_realloc_raw(vm, prog, sizeof *prog, 0);
@@ -181,25 +185,16 @@ JsValue js_regexp_new(JsContext *ctx, const uint16_t *pat, uint32_t pat_len,
         *err = JS_REGEXP_FLAGS_ERROR;
         return js_undefined();
     }
-    if (vm->regexp_live >= JS_REGEXP_MAX_LIVE) {
-        /*
-         * The count falls at sweep, so a script that evaluates regex literals
-         * in a loop — every evaluation is a fresh object, per the spec — can
-         * be holding the whole cap in garbage. Refusing on that would fail
-         * code that is not, in fact, keeping 64 patterns alive: collect first
-         * and only refuse if they really are all reachable. Same shape as
-         * js_gc_new_cell's collect-and-retry for an allocation that did not
-         * fit, and safe for the same reason — this function is about to
-         * allocate anyway, so every caller already tolerates a collection
-         * here.
-         */
-        js_gc_collect(vm);
-        if (vm->regexp_live >= JS_REGEXP_MAX_LIVE) {
-            *err = "RangeError: too many live regular expressions";
-            return js_undefined();
-        }
-    }
+    /* This function makes a cell, so it is a safe point, and what it asks the heap for besides
+     * the cell is treated as the cell is (js_gc_new_cell): refused, the heap is collected and it
+     * is asked for again. The limit does not collect for a buffer on its own (realloc_impl), and
+     * a pattern is mostly buffers: without this a heap that garbage had filled refused the
+     * pattern though nothing live stood in its way. */
     uint16_t *pbuf = js_realloc_raw(vm, NULL, 0, ((size_t)pat_len + 1) * sizeof(uint16_t));
+    if (!pbuf && !js_work_spent()) {
+        js_gc_collect(vm);
+        pbuf = js_realloc_raw(vm, NULL, 0, ((size_t)pat_len + 1) * sizeof(uint16_t));
+    }
     if (!pbuf) {
         *err = "out of memory";
         return js_undefined();
@@ -229,16 +224,29 @@ JsValue js_regexp_new(JsContext *ctx, const uint16_t *pat, uint32_t pat_len,
     re->vctx = NULL; /* built on first match, reused after — see js_regexp.h */
     memset(&re->prog, 0, sizeof re->prog); /* compile_into requires zero init */
     program_set_allocator(&re->prog, re_vm_realloc, vm);
-    vm->regexp_live++; /* balanced by js_regexp_release at sweep */
 
     JsValue rev = js_value_from_cell(c);
     js_gc_protect(vm, &rev);
+    re_alloc_failed = false;
     compile_into(&re->prog, pbuf, mask);
+    if (re->prog.error && re_alloc_failed && !js_work_spent()) {
+        /* the compile was refused memory: once more, from nothing, with the garbage gone */
+        js_gc_collect(vm);
+        program_release(&re->prog);
+        memset(&re->prog, 0, sizeof re->prog);
+        program_set_allocator(&re->prog, re_vm_realloc, vm);
+        re_alloc_failed = false;
+        compile_into(&re->prog, pbuf, mask);
+    }
+    bool refused = re_alloc_failed;
+    re_alloc_failed = false;
     js_realloc_raw(vm, pbuf, ((size_t)pat_len + 1) * sizeof(uint16_t), 0);
     if (re->prog.error) {
         /* the cell stays on the GC list and is swept as a normal regexp;
-         * release() frees whatever buffers the failed compile left */
-        *err = re->prog.error;
+         * release() frees whatever buffers the failed compile left. A compile the heap refused
+         * says so in the engine's words ("InternalError: out of memory compiling pattern"),
+         * and a script is told what any other refusal tells it. */
+        *err = refused ? "out of memory" : re->prog.error;
         js_gc_unprotect(vm, &rev);
         return js_undefined();
     }
@@ -286,10 +294,10 @@ void js_regexp_mark(JsVm *vm, JsObject *o) {
 }
 
 size_t js_regexp_release(JsVm *vm, JsObject *o) {
+    (void)vm; /* the buffers go back through the allocator the program was given */
     JsRegExp *re = (JsRegExp *)o;
     vm_context_free(re->vctx);
     program_release(&re->prog);
-    vm->regexp_live--;
     return sizeof *re;
 }
 

@@ -61,6 +61,10 @@ struct JsGcCell {
     uint8_t kind;
     uint8_t mark;
 };
+/* JsGcCell.mark. Outside a collection it is JS_MARK_NONE; in one, bit 0 says the cell was found
+ * live. The other two are a weak map's key (js_weak.h): one not found live that entries wait
+ * on, and one of those found live since, whose entries are looked up when it is traced. */
+enum { JS_MARK_NONE = 0, JS_MARK_LIVE = 1, JS_MARK_AWAITED = 2, JS_MARK_ARRIVED = 3 };
 
 typedef struct JsString {
     JsGcCell gc;
@@ -991,7 +995,6 @@ struct JsVm {
                          * seed, in which case it randomizes atom/property hashing
                          * to defeat HashDoS. Fixed for the VM's lifetime (unlike
                          * rng_state, which Math.random mutates). */
-    uint32_t regexp_live; /* live compiled patterns */
     /* Asynchronous stop request. Written by js_vm_interrupt, which may be
      * called from another thread or a signal handler while this VM is running,
      * and only ever read. It is a one-way request flag, not synchronization:
@@ -1006,6 +1009,9 @@ struct JsVm {
     size_t gc_threshold_init;
     bool gc_stress;
     bool gc_running;
+    /* The heap limit refused a block (js_realloc_raw, which does not collect): the next safe
+     * point does, whatever the threshold says */
+    bool gc_wanted;
     /* Set when the root array could not grow (true allocator failure, not the
      * heap limit — roots are exempt from it). A live value is unrooted
      * somewhere up the C stack, so collecting would free something still in
@@ -1014,6 +1020,19 @@ struct JsVm {
     JsGcCell **mark_stack;
     size_t mark_len, mark_cap;
     bool mark_overflow;
+    /* What the collection running, or the last one, did: the cells found live, those of them
+     * with parts to look through, and the slots of the rows it went along (an object's
+     * properties and elements, a stack, a Map's entries: counted a row at a time, by whoever
+     * marks one, and not a value at a time, which made marking an array of numbers twice the
+     * time). js_gc_collect charges them to the running budget when it is done (JS_WORK_MARK,
+     * _TRACE, _SLOT). */
+    size_t gc_marked, gc_traced, gc_visits;
+    /* The weak map entries whose values wait for their keys to be found live, sorted by key
+     * (js_weak.h): room for every weak map entry there is, kept ahead of the collection as
+     * the mark stack's is (weak_put) */
+    struct JsEphemeron *eph;
+    size_t eph_len, eph_cap;
+    size_t weak_entries; /* the entries of all weak maps */
     JsValue **roots;
     size_t roots_len, roots_cap;
     /* Map and Set iterators not yet done, held weakly: each is on its collection's list too,
@@ -1139,13 +1158,27 @@ static inline JsPromise *js_value_promise(JsValue v) { return (JsPromise *)js_va
  * (a search, a sort, a regexp) is charged by the native itself with js_native_charge_n, a batch at
  * a time, so the interrupt stops it too. */
 #define JS_WORK_PER_FUEL 8u
-/* An allocation's own cost is its share of the collector's as well as the allocator's: a cell
- * that is made and dropped costs about 40 ns (an empty object, 88 bytes), and one made while
- * other cells live, or kept, 60 to 80, the collector marking what lives once for every such
- * heap's worth allocated. The rate is set by the second, so a loop that only makes and drops
- * cells is charged up to twice its time (test/test_work.c has both kinds of row). It does not
- * cover a heap held at its limit, where the collector runs every thirty-second of the limit. */
-#define JS_WORK_ALLOC 160u
+/* An allocation's own cost: the allocator's call, and the sweep's when the block is freed, about
+ * 15 ns beside its bytes. It was 160 when it stood for the collector's marking as well (a cell
+ * kept, or made while others live, costs 60 to 80 ns in all), which charged a loop that only
+ * makes and drops cells twice its time and a heap held near its limit, where the collector runs
+ * again and again over the same live cells, a twentieth of it. The marking is charged by the
+ * collection now, below. */
+#define JS_WORK_ALLOC 48u
+/* The collector's marking, charged by each collection when it is done to whatever budget is
+ * running (js_gc_collect): a cell found live, marked and passed over by the sweep, about 12 ns;
+ * one with parts to look through, taken up again, 15 more; and a slot of the rows it goes
+ * along, about 1 ns (an array's elements; a property slot is counted as five, a Map's entry as
+ * four, a weak map's entry sixteen each time it is gone over: what they measure, most of it
+ * memory not in the cache). A collection is not interrupted, so what it charges is charged
+ * after it: a budget it spends refuses the allocation that follows and stops the fiber.
+ * So what a script is charged depends on when its collections fall and what is live then: on
+ * the heap limit, the first threshold (JsVm.gc_threshold_init), the memory host objects say
+ * they hold (external_bytes) and the collections the host asks for, as well as on the script.
+ * It is the same from run to run of the same script in the same VM set up the same way. */
+#define JS_WORK_MARK 36u
+#define JS_WORK_TRACE 48u
+#define JS_WORK_SLOT 3u
 #define JS_WORK_HASH 4u
 #define JS_WORK_SETTLE 65536u
 extern _Thread_local struct JsContext *js_running_ctx; /* the context whose fiber runs, or NULL */
@@ -1156,6 +1189,18 @@ static inline void js_work(uint64_t bytes) {
     js_work_debt += bytes;
     if (js_work_debt >= JS_WORK_SETTLE)
         js_work_settle();
+}
+/* A hash table's lookup or insertion went from its key's home slot HOME to slot AT of a table
+ * of MASK + 1: the slots it passed are charged, JS_WORK_PROBE each. A table whose keys spread
+ * passes one or two, and its cost is the instruction's or the native's; one whose keys a script
+ * chose to share a hash (the hashes are fixed functions of the keys, which anyone can run
+ * backwards: numbers through js_bits_hash, strings through FNV-1a unless the host seeds it)
+ * passes every key before it, and n insertions were n squared over two slots that nothing
+ * paid for, seconds of them on a few thousand units of fuel. */
+#define JS_WORK_PROBE 8u
+static inline void js_work_probes(uint32_t home, uint32_t at, uint32_t mask) {
+    if (at != home)
+        js_work((uint64_t)((at - home) & mask) * JS_WORK_PROBE);
 }
 /* The running budget is spent by work: the fiber throws the budget's error at its next
  * instruction, whatever the native it is in gives back or reports, so a loop that allocates
@@ -1194,8 +1239,15 @@ static inline bool js_work_ahead(uint64_t bytes) {
  * counting here), and one of a number's digits read and converted (about 2.5 ns) */
 #define JS_WORK_UNIT 3u
 #define JS_WORK_DIGIT 8u
+/* A native entered, by whatever calls it: the record of the call made and taken down and the
+ * native's own reading of its receiver and arguments, about 10 ns where the instruction that
+ * calls it pays for 2.6 (`f(k)` with f = Math.abs is three instructions and 15.6 ns more than
+ * the loop without it; Math.random(), two and 10.2). What the native then does is its own to
+ * charge. */
+#define JS_WORK_NATIVE 24u
 /* A native called by a native (js_call: Set.prototype.isSubsetOf calling `has` an entry, an
- * iterator's `next`): the call's own cost, which no instruction pays, about 25 ns */
+ * iterator's `next`): the call's own cost, which no instruction pays, about 25 ns, of which
+ * JS_WORK_NATIVE is the part every native's entry is charged */
 #define JS_WORK_CALL 80u
 /* A function of a script's called from outside the dispatch loop (js_call: by a native, as the
  * callback of each element, a comparator, a promise's reaction, a registry's cleanup; or by the
@@ -1271,7 +1323,7 @@ size_t js_pool_trim(JsVm *vm);
 JsGcCell *js_gc_new_cell(JsVm *vm, JsGcKind kind, size_t size);
 JsGcCell *js_gc_new_cell_quiet(JsVm *vm, JsGcKind kind, size_t size); /* never collects */
 struct JsTrace *js_raise_trace(JsContext *ctx);
-void js_gc_maybe(JsVm *vm);
+bool js_gc_maybe(JsVm *vm); /* true when it collected */
 void js_gc_mark_value(JsVm *vm, JsValue v);
 void js_gc_mark_cell(JsVm *vm, JsGcCell *c);
 void js_gc_free_cell(JsVm *vm, JsGcCell *c, bool remove_atoms);

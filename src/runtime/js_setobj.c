@@ -504,6 +504,7 @@ static bool set_isDisjointFrom(JsContext *ctx, JsValue tv, const JsValue *args, 
 
 void js_setobj_mark(JsVm *vm, JsObject *o) {
     JsSetObj *s = (JsSetObj *)o;
+    vm->gc_visits += 2 * (size_t)s->used;
     for (uint32_t i = 0; i < s->used; i++)
         js_gc_mark_value(vm, s->items[i]); /* a tombstone is no cell */
 }

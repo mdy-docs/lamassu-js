@@ -276,6 +276,19 @@ static void test_flags_semantics(void) {
     eq("/(a)/d.exec('xa').indices[0].join(',');", "1,2");
     eq_s("/(?<g>a)/d.exec('xa').indices.groups.g.join(',');", "1,2");
     eq("/(a)|(b)/d.exec('b').indices[1];", "undefined");
+    /* under /u a backreference is code points: a lone lead surrogate is not repeated by the
+     * first half of a pair (baru-re 0.8.0; the engine compared units) */
+    eq("/(.)\\1/u.exec('\\uD83D\\uD83D\\uDE00') + '|' + /(.)\\1/u.exec('\\uD83D\\uD83Dx').index + '|' +"
+       "/(.)\\1/.exec('\\uD83D\\uD83D\\uDE00').index + '|' + /(?<=\\1(.))x/u.exec('\\uD83D\\uDE00\\uDE00x');",
+       "null|0|0|null");
+    /* a lookahead may be quantified without /u (Annex B, which V8 has), and a repetition that
+     * matched nothing is dropped with its captures; the engine refused the pattern */
+    eq("/(?=a)*b/.exec('ab').index + '|' + /(?=(a))*a/.exec('ab')[1] + '|' + /x(?=(a))+/.exec('xab')[1] + '|' +"
+       "/(?!a){2}/.exec('ab').index;",
+       "1|undefined|a|1");
+    eq("let r = ''; for (const [s, f] of [['(?=a)+', 'u'], ['(?<=a)+', ''], ['(?<!a)*', 'u']])"
+       " { try { new RegExp(s, f); r += 'ok '; } catch (e) { r += e.name + ' '; } } r;",
+       "SyntaxError SyntaxError SyntaxError ");
 }
 
 static void test_step_budget(void) {
@@ -343,24 +356,44 @@ static void test_context_reuse(void) {
 }
 
 static void test_lifecycle(void) {
-    /* transient patterns are collected: far more than the live cap in total */
+    /* transient patterns are collected */
     eq("for (let i = 0; i < 100; i++) RegExp('x' + i); 'ok';", "ok");
     /* Distinct literals, evaluated once each and dropped: every evaluation is
-     * a fresh object, so this makes far more patterns than the cap while
-     * keeping none. It must not be refused — the cap counts live patterns,
-     * and these are garbage by the time the next one is built. */
+     * a fresh object, garbage by the time the next one is built. */
     eq("let n = 0;"
        "for (let i = 0; i < 200; i++) {"
        "  if (/a/.test('a')) n++; if (/b/.test('b')) n++; if (/c/.test('c')) n++;"
        "}"
        "n;",
        "600");
-    /* the live-pattern cap trips when they are all kept reachable — and it
-     * is a cap for a grammar's worth of patterns, not a handful: a few
-     * hundred live is what highlight.js keeps, and is fine */
-    eq("const a = []; for (let i = 0; i < 500; i++) a.push(RegExp('x' + i)); a.length;", "500");
-    err("const a = []; for (let i = 0; i < 4100; i++) a.push(RegExp('x' + i)); 1;",
-        "RangeError: too many live regular expressions");
+    /* As many may be kept as the heap has room for, as in V8: there is no count of live patterns
+     * (there was, of 4096). What bounds them is the heap limit, each one's compiled program and
+     * what it keeps from its matches being the VM's memory. */
+    eq("const a = []; for (let i = 0; i < 20000; i++) a.push(RegExp('x' + i));"
+       "let n = 0; for (let i = 0; i < 20000; i += 997) if (a[i].test('ax' + i)) n++;"
+       "a.length + '|' + n;", "20000|21");
+    run_heap_limit = 8u << 20;
+    err("const a = []; for (;;) { const r = RegExp('x' + a.length); r.test('x'); a.push(r); }",
+        "Error: out of memory");
+    eq("const a = []; let n = 0;"
+       "try { for (;;) { const r = RegExp('(?<k>[a-f]+)' + a.length); r.test('abc' + a.length); a.push(r); } }"
+       "catch (e) { n = a.length; a.length = 0; }"
+       "n > 1000 && n < 100000 && /b+/.exec('abbc')[0] === 'bb';", "true");
+    /* and a pattern whose own buffers the heap, full of what was just dropped, has no room for: the
+     * heap is collected for them as it is for a cell */
+    eq("const a = []; let n = 0;"
+       "try { for (;;) a.push(new Array(1000).fill(a.length)); } catch (e) { n = a.length; a.length = 0; }"
+       "const p = []; for (let i = 0; i < 60; i++) p.push('(?<g' + i + '>[a-f' + i + ']+;)');"
+       "n > 100 && new RegExp(p.join('|')).exec('zzfade7;').groups.g7;", "fade7;");
+    /* and one the heap has no room for with the garbage gone is refused as anything else is: the
+     * engine has words of its own for it ("InternalError: out of memory compiling pattern"),
+     * which a script saw where the limit fell inside a compile */
+    eq("const p = []; for (let i = 0; i < 60; i++) p.push('(?<g' + i + '>[a-f' + i + ']+;)');"
+       "const src = p.join('|'), a = []; let m = 0;"
+       "try { for (;;) a.push(new Array(1000).fill(a.length)); } catch (e) {}"
+       "try { new RegExp(src); } catch (e) { m = e.message === 'out of memory' ? 1 : e.message.length; }"
+       "a.length = 0; m;", "1");
+    run_heap_limit = 0;
     /* a literal creates a fresh object per evaluation */
     eq("let last = null, diff = false;"
        "for (let i = 0; i < 3; i++) { const r = /a/; diff = diff || r === last; last = r; }"
@@ -488,7 +521,10 @@ static void test_sized_by_need(void) {
 /* A greedy loop saves a choice for every time round, so a long run of matching text needs a deep
  * backtrack stack. The engine bounded it at 2^19 entries and gave up as "no match":
  * /^[a-z]+$/.test(s) was false for 600,000 letters. The stack is bounded in bytes now (64 MB, as
- * V8's is), a match that needs more throws what V8 throws, and one that fits is right. */
+ * V8's is), a match that needs more throws what V8 throws, and one that fits is right. And a
+ * quantifier over one literal or one class is no loop: the engine takes the run in one
+ * instruction with one saved choice for all of it (baru-re 0.8.0), so that [a-z]+ and .* go as
+ * far as the subject does, as they do in V8, and the bound is for loops over groups. */
 static void test_deep_matches(void) {
     eq("const s = 'abcdefgh'.repeat(75000);"
        "/^[a-z]+$/.test(s) + '|' + /^.*$/.test(s) + '|' + /[a-z]+/.exec(s)[0].length + '|' +"
@@ -503,19 +539,29 @@ static void test_deep_matches(void) {
        "m + '|' + n + '|' + re.test('abc') + '|' + re.test(s.slice(0, 8000)) + '|' + re.exec('hgx');",
        "RangeError: Maximum call stack size exceeded|RangeError|true|true|null");
     /* not a search's every start position in turn, which was the step budget's error instead
-     * (the run is long enough for the bound where an entry is 56 bytes and where, a pointer
-     * being 4, it is smaller) */
-    err("/[a-z]+\\d/.exec('abcdefgh'.repeat(300000));", "RangeError: Maximum call stack size exceeded");
+     * (the subject is long enough for the bound where an entry is some 70 bytes and where, a
+     * pointer being 4, it is smaller) */
+    err("/(?:[a-z][a-z])+\\d/.exec('abcdefgh'.repeat(600000));", "RangeError: Maximum call stack size exceeded");
     /* a heap limit below the stack's bound refuses first, and that is out of memory */
     run_heap_limit = 24u << 20;
-    err("/^[a-z]+$/.test('abcdefgh'.repeat(75000));", "Error: out of memory");
+    err("/^(?:[a-z][a-z])+$/.test('abcdefgh'.repeat(150000));", "Error: out of memory");
     /* the stack a deep match grew goes when the match is done: forty kept patterns, each matched
-     * once against a run that takes some 7 MB of stack, in a heap that holds three of them */
-    eq("const a = [], s = 'abcdefgh'.repeat(12500); let n = 0;"
-       "for (let i = 0; i < 40; i++) { const r = new RegExp('^[a-z]+$|' + i); if (r.test(s)) n++; a.push(r); }"
+     * once against a subject that takes some 9 MB of stack, in a heap that holds two of them */
+    eq("const a = [], s = 'abcdefgh'.repeat(25000); let n = 0;"
+       "for (let i = 0; i < 40; i++) { const r = new RegExp('^(?:[a-z][a-z])+$|' + i); if (r.test(s)) n++; a.push(r); }"
        "n + '|' + a.length;",
        "40|40");
+    /* a run needs none of it: 2.4 million units in that heap, whether they match, are all given
+     * back or are crossed backward in a lookbehind, where the loop was out of memory at 600,000 */
+    eq("const s = 'abcdefgh'.repeat(300000);"
+       "/^[a-z]+$/.test(s) + '|' + /^.*$/.test(s) + '|' + /^[a-z]+\\d/.exec(s) + '|' + /^\\w{3,}!/.test(s) + '|' +"
+       "/[^!]*/.exec(s)[0].length + '|' + /^[a-h]+(?<=^.*)$/.test(s) + '|' + /^(?:[a-z])+$/.test(s);",
+       "true|true|null|false|2400000|true|true");
     run_heap_limit = 0;
+    /* what bounds a run is the step budget, as it bounds any match: a search that crosses the
+     * same letters from every start position is quadratic, in V8 too, which finishes it */
+    err("/[a-z]+\\d/.exec('abcdefgh'.repeat(4000));", "RangeError: regular expression step budget exhausted");
+    eq("/[a-z]+\\d/.exec('abcdefgh'.repeat(100));", "null");
 }
 
 int main(void) {

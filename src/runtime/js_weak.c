@@ -20,7 +20,7 @@ static bool weak_ok(JsValue v) {
 }
 
 static bool cell_marked(JsValue v) {
-    return js_value_cell(v)->mark != 0;
+    return (js_value_cell(v)->mark & JS_MARK_LIVE) != 0;
 }
 
 /* ---- storage ---- */
@@ -37,14 +37,37 @@ static int64_t weak_find(const JsWeakObj *w, JsValue key) {
     return js_valindex_find(w->index, w->index_cap, w->keys, key);
 }
 
+/* Room in the collector's table for one more weak map entry (js_weak.h) */
+static bool eph_reserve(JsVm *vm) {
+    if (vm->weak_entries < vm->eph_cap)
+        return true;
+    size_t ncap = vm->eph_cap ? vm->eph_cap * 2 : 16;
+    JsEphemeron *ne = js_realloc_raw(vm, vm->eph, vm->eph_cap * sizeof *ne, ncap * sizeof *ne);
+    if (!ne)
+        return false;
+    vm->eph = ne;
+    vm->eph_cap = ncap;
+    return true;
+}
+
+void js_weak_vm_free(JsVm *vm) {
+    js_realloc_internal(vm, vm->eph, vm->eph_cap * sizeof *vm->eph, 0);
+    vm->eph = NULL;
+    vm->eph_cap = vm->eph_len = 0;
+}
+
 /* A weak map's or set's KEY gets VALUE (ignored for a set). False on OOM. */
 static bool weak_put(JsVm *vm, JsWeakObj *w, JsValue key, JsValue value) {
+    js_work(256); /* hashing and probing, as a Map's set (js_mapobj.c) */
     int64_t i = weak_find(w, key);
     if (i >= 0) {
         if (w->values)
             w->values[(uint32_t)i] = value;
         return true;
     }
+    bool map = w->obj.obj_kind == JS_OBJ_WEAKMAP;
+    if (map && !eph_reserve(vm))
+        return false;
     if (!weak_reserve(vm, w, w->count + 1))
         return false;
     w->keys[w->count] = key;
@@ -55,13 +78,17 @@ static bool weak_put(JsVm *vm, JsWeakObj *w, JsValue key, JsValue value) {
         w->count--;
         return false;
     }
+    if (map)
+        vm->weak_entries++;
     return true;
 }
 
 /* Removes the entry at I, moving the last one into its place (there is no order to keep).
  * REINDEX keeps the index right as it goes, at the cost of a lookup (a prune rebuilds it once at
  * the end instead). Allocates nothing. */
-static void weak_remove_at(JsWeakObj *w, uint32_t i, bool reindex) {
+static void weak_remove_at(JsVm *vm, JsWeakObj *w, uint32_t i, bool reindex) {
+    if (w->obj.obj_kind == JS_OBJ_WEAKMAP)
+        vm->weak_entries--;
     if (reindex)
         js_valindex_remove(w->index, w->index_cap, w->keys, i);
     uint32_t last = --w->count;
@@ -142,9 +169,19 @@ bool js_weak_side_get(const JsObject *table, JsValue key, JsValue *out) {
 
 void js_weak_mark(JsVm *vm, JsObject *o) {
     JsWeakObj *w = (JsWeakObj *)o;
+    if (o->obj_kind == JS_OBJ_WEAKMAP) {
+        /* the values of the keys found live before the map was; a key found later looks its
+         * entries up (js_weak_arrived) */
+        vm->gc_visits += 16 * (size_t)w->count;
+        for (uint32_t i = 0; i < w->count; i++)
+            if (cell_marked(w->keys[i]))
+                js_gc_mark_value(vm, w->values[i]);
+        return;
+    }
     if (o->obj_kind != JS_OBJ_FINREG)
-        return; /* keys, values and targets are weak: see js_weak_ephemerons */
+        return; /* keys and targets are weak */
     js_gc_mark_value(vm, w->callback);
+    vm->gc_visits += (size_t)w->count + (w->pending_count - w->pending_head);
     for (uint32_t i = 0; i < w->count; i++)
         js_gc_mark_value(vm, w->values[i]); /* held values: strong */
     for (uint32_t i = w->pending_head; i < w->pending_count; i++)
@@ -153,6 +190,8 @@ void js_weak_mark(JsVm *vm, JsObject *o) {
 
 size_t js_weak_release(JsVm *vm, JsObject *o) {
     JsWeakObj *w = (JsWeakObj *)o;
+    if (o->obj_kind == JS_OBJ_WEAKMAP)
+        vm->weak_entries -= w->count;
     js_realloc_raw(vm, w->keys, (size_t)w->cap * sizeof(JsValue), 0);
     js_realloc_raw(vm, w->values, (size_t)w->vcap * sizeof(JsValue), 0);
     js_realloc_raw(vm, w->tokens, (size_t)w->tcap * sizeof(JsValue), 0);
@@ -162,20 +201,101 @@ size_t js_weak_release(JsVm *vm, JsObject *o) {
     return sizeof(JsWeakObj);
 }
 
-bool js_weak_ephemerons(JsVm *vm) {
-    bool marked = false;
+/* Sorts E[0..N) by key, in place and in n log n whatever the order it comes in (a heap sort:
+ * nothing can be allocated here, and the order is a script's to choose) */
+static bool eph_less(const JsEphemeron *a, const JsEphemeron *b) {
+    return (uintptr_t)a->key < (uintptr_t)b->key;
+}
+
+static void eph_sift(JsEphemeron *e, size_t i, size_t n) {
+    JsEphemeron x = e[i];
+    for (;;) {
+        size_t c = 2 * i + 1;
+        if (c >= n)
+            break;
+        if (c + 1 < n && eph_less(&e[c], &e[c + 1]))
+            c++;
+        if (!eph_less(&x, &e[c]))
+            break;
+        e[i] = e[c];
+        i = c;
+    }
+    e[i] = x;
+}
+
+static void eph_sort(JsEphemeron *e, size_t n) {
+    for (size_t i = n / 2; i-- > 0;)
+        eph_sift(e, i, n);
+    for (size_t m = n; m-- > 1;) {
+        JsEphemeron x = e[0];
+        e[0] = e[m];
+        e[m] = x;
+        eph_sift(e, 0, m);
+    }
+}
+
+void js_weak_await(JsVm *vm) {
+    size_t n = 0;
     for (JsWeakObj *w = vm->weak_list; w; w = w->weak_next) {
-        if (w->obj.obj_kind != JS_OBJ_WEAKMAP || !w->obj.gc.mark)
+        if (w->obj.obj_kind != JS_OBJ_WEAKMAP)
             continue;
+        bool live = (w->obj.gc.mark & JS_MARK_LIVE) != 0;
+        vm->gc_visits += 16 * (size_t)w->count;
         for (uint32_t i = 0; i < w->count; i++) {
             JsValue v = w->values[i];
-            if (cell_marked(w->keys[i]) && js_value_is_cell(v) && !cell_marked(v)) {
-                js_gc_mark_value(vm, v);
-                marked = true;
+            if (!js_value_is_cell(v) || cell_marked(v))
+                continue; /* nothing that a key would keep alive */
+            JsGcCell *k = js_value_cell(w->keys[i]);
+            if (k->mark & JS_MARK_LIVE) {
+                if (live)
+                    js_gc_mark_value(vm, v);
+                continue; /* a map reached later marks it then (js_weak_mark) */
             }
+            if (n == vm->eph_cap) {
+                /* not while weak_put keeps the room; abandoned like a mark stack too small */
+                vm->mark_overflow = true;
+                return;
+            }
+            k->mark = JS_MARK_AWAITED;
+            vm->eph[n].key = k;
+            vm->eph[n].map = w;
+            n++;
         }
     }
-    return marked;
+    vm->eph_len = n;
+    eph_sort(vm->eph, n);
+    /* the sort's steps, each about what a value looked at is */
+    for (size_t m = n; m > 1; m >>= 1)
+        vm->gc_visits += 2 * n;
+}
+
+void js_weak_arrived(JsVm *vm, JsGcCell *key) {
+    const JsEphemeron *e = vm->eph;
+    size_t lo = 0, hi = vm->eph_len;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if ((uintptr_t)e[mid].key < (uintptr_t)key)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    JsValue kv = js_value_from_cell(key);
+    for (; lo < vm->eph_len && e[lo].key == key; lo++) {
+        JsWeakObj *w = e[lo].map;
+        vm->gc_visits += 4; /* the search's share, and the entry found again */
+        if (!(w->obj.gc.mark & JS_MARK_LIVE))
+            continue; /* if it is reached, it finds this key live (js_weak_mark) */
+        int64_t i = weak_find(w, kv);
+        if (i >= 0)
+            js_gc_mark_value(vm, w->values[(uint32_t)i]);
+    }
+}
+
+void js_weak_settle(JsVm *vm) {
+    for (size_t i = 0; i < vm->eph_len; i++)
+        if (vm->eph[i].key->mark == JS_MARK_AWAITED)
+            vm->eph[i].key->mark = JS_MARK_NONE;
+    vm->eph_len = 0;
 }
 
 void js_weak_prune(JsVm *vm) {
@@ -193,7 +313,7 @@ void js_weak_prune(JsVm *vm) {
             uint32_t before = w->count;
             for (uint32_t i = w->count; i-- > 0;)
                 if (!cell_marked(w->keys[i]))
-                    weak_remove_at(w, i, false);
+                    weak_remove_at(vm, w, i, false);
             if (w->count != before)
                 js_valindex_rebuild(w->index, w->index_cap, w->keys, w->count);
             break;
@@ -215,7 +335,7 @@ void js_weak_prune(JsVm *vm) {
                 w->pending[w->pending_count] = w->values[i];
                 w->pending_tokens[w->pending_count] = w->tokens[i];
                 w->pending_count++;
-                weak_remove_at(w, i, false);
+                weak_remove_at(vm, w, i, false);
                 if (js_is_function(w->callback))
                     vm->weak_cleanup_pending = true;
             }
@@ -298,8 +418,10 @@ static bool wm_delete(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
     if (!this_weak(ctx, tv, JS_OBJ_WEAKMAP, "WeakMap", &w, r))
         return false;
     int64_t i = weak_ok(ARG(0)) ? weak_find(w, ARG(0)) : -1;
-    if (i >= 0)
-        weak_remove_at(w, (uint32_t)i, true);
+    if (i >= 0) {
+        js_work(256); /* as a Map's delete: hashing and probing, and the last entry's move */
+        weak_remove_at(ctx->vm, w, (uint32_t)i, true);
+    }
     *r = js_bool(i >= 0);
     return true;
 }
@@ -399,8 +521,10 @@ static bool ws_delete(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
     if (!this_weak(ctx, tv, JS_OBJ_WEAKSET, "WeakSet", &w, r))
         return false;
     int64_t i = weak_ok(ARG(0)) ? weak_find(w, ARG(0)) : -1;
-    if (i >= 0)
-        weak_remove_at(w, (uint32_t)i, true);
+    if (i >= 0) {
+        js_work(256); /* as a Set's delete */
+        weak_remove_at(ctx->vm, w, (uint32_t)i, true);
+    }
     *r = js_bool(i >= 0);
     return true;
 }
@@ -442,6 +566,7 @@ static bool keep_during_job(JsContext *ctx, JsValue target) {
 void js_weak_mark_kept(JsVm *vm, JsObject *kept) {
     JsWeakObj *w = (JsWeakObj *)kept;
     js_gc_mark_cell(vm, &kept->gc);
+    vm->gc_visits += w->count;
     for (uint32_t i = 0; i < w->count; i++)
         js_gc_mark_value(vm, w->keys[i]);
 }
@@ -552,7 +677,7 @@ static bool fr_unregister(JsContext *ctx, JsValue tv, const JsValue *args, int a
         return nthrow(ctx, r, "out of memory");
     for (uint32_t i = w->count; i-- > 0;) {
         if (js_strict_equals(w->tokens[i], token)) {
-            weak_remove_at(w, i, false);
+            weak_remove_at(ctx->vm, w, i, false);
             removed = true;
         }
     }

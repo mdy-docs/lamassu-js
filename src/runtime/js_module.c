@@ -63,6 +63,9 @@ void js_gc_mark_module(JsVm *vm, JsModule *m) {
         js_gc_mark_cell(vm, &m->top_capability->gc);
     if (m->cycle_root)
         js_gc_mark_cell(vm, &m->cycle_root->gc);
+    vm->gc_visits += (size_t)m->async_parent_count + 4 * (size_t)m->import_count + 4 * (size_t)m->star_count +
+                     m->dep_spec_count + m->dep_count + 3 * (size_t)m->binding_count + m->mirror_count +
+                     m->mirrored.used;
     for (uint32_t i = 0; i < m->async_parent_count; i++)
         js_gc_mark_cell(vm, &m->async_parents[i]->gc);
     for (uint32_t i = 0; i < m->import_count; i++) {

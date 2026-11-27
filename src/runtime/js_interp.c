@@ -2028,6 +2028,7 @@ __attribute__((noinline)) static bool call_native(JsContext *ctx, JsFiber *fiber
                                                   bool is_new, JsValue *res) {
     JsNative *outer_native = ctx->running_native;
     ctx->running_native = nf;
+    js_work(JS_WORK_NATIVE);
     JsNativeAct act;
     act.outer = ctx->native_act;
     act.nf = nf;
@@ -4804,7 +4805,7 @@ bool js_call(JsContext *ctx, JsValue fn, JsValue this_val, const JsValue *args,
         JsNative *nf = (JsNative *)c;
         /* a native calling a native, with no instruction between them to pay or to stop: the
          * call is counted, and is not made once the budget is spent */
-        if (js_work_over(JS_WORK_CALL)) {
+        if (js_work_over(JS_WORK_CALL - JS_WORK_NATIVE)) { /* call_native counts the rest */
             *result = js_oom_value(ctx->vm);
             return false;
         }

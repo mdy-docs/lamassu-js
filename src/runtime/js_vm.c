@@ -1,5 +1,6 @@
 #include "js_bytecode.h" /* js_builtins_init */
 #include "lamassu_internal.h"
+#include "js_weak.h" /* js_weak_vm_free */
 #include "js_pool.h"
 
 #define JS_GC_DEFAULT_THRESHOLD ((size_t)256 * 1024)
@@ -68,8 +69,10 @@ static void *realloc_impl(JsVm *vm, void *ptr, size_t old_size, size_t new_size,
      * it, and sweep only frees), so the exemption bought nothing but a hole. */
     if (limited && vm->heap_limit && over_limit(vm, pool_need(vm, ptr, old_size, new_size))) {
         pool_release(vm);
-        if (over_limit(vm, pool_need(vm, ptr, old_size, new_size)))
+        if (over_limit(vm, pool_need(vm, ptr, old_size, new_size))) {
+            vm->gc_wanted = true; /* the next safe point collects (js_gc_maybe) */
             return NULL;
+        }
     }
     void *p = pool_realloc(vm, ptr, old_size, new_size);
     if (p)
@@ -196,6 +199,7 @@ void js_vm_free(JsVm *vm) {
                         0);
     js_realloc_internal(vm, vm->roots, vm->roots_cap * sizeof *vm->roots, 0);
     js_realloc_internal(vm, vm->mark_stack, vm->mark_cap * sizeof *vm->mark_stack, 0);
+    js_weak_vm_free(vm);
     /* The pool's chunks, now empty. One with a block still in use (a leak) stays with the host,
      * where whoever counts the host's blocks finds it. */
     pool_release(vm);

@@ -3,14 +3,37 @@
  *
  * Each is a JS_KIND_OBJECT cell (obj_kind JS_OBJ_WEAKMAP, _WEAKSET, _WEAKREF, _FINREG) on the
  * VM's weak list (JsVm.weak_list). The collector does not trace what they hold weakly: a weak
- * map's or set's keys, a weak ref's target, a registry's targets and unregister tokens. After
- * marking it runs js_weak_ephemerons, which marks a live weak map's value whose key is marked,
- * until nothing more is marked (a value stays alive as long as its key and the map do, and no
- * longer: an ephemeron). Before the sweep js_weak_prune drops the entries whose keys are about
- * to be freed, empties weak refs whose targets are, and moves a registry's dead targets' held
- * values to its pending list. Nothing allocates during collection: the cleanup callbacks run
- * later, from js_run_jobs once the microtask queue is empty (V8 runs them as a task of their
- * own), through js_weak_run_cleanups.
+ * map's or set's keys, a weak ref's target, a registry's targets and unregister tokens. Before
+ * the sweep js_weak_prune drops the entries whose keys are about to be freed, empties weak refs
+ * whose targets are, and moves a registry's dead targets' held values to its pending list.
+ * Nothing allocates during collection: the cleanup callbacks run later, from js_run_jobs once
+ * the microtask queue is empty (V8 runs them as a task of their own), through
+ * js_weak_run_cleanups.
+ *
+ * A weak map's value stays alive as long as its key and the map both do, and no longer (an
+ * ephemeron), and a value can be what keeps another entry's key alive, in this map or another.
+ * Each entry is settled by whichever of its two is traced later:
+ *
+ *   - a weak map traced marks the values of its keys already found live (js_weak_mark);
+ *   - after the roots are traced, js_weak_await does the same for every map, and puts each
+ *     entry it could not settle (the key not found live, the value a cell not yet marked) in a
+ *     table, JsVm.eph, sorted by key, marking the key JS_MARK_AWAITED. That is every entry a
+ *     later key could still settle, of dead maps too: a map may yet be reached through a value;
+ *   - a cell marked while it is awaited becomes JS_MARK_ARRIVED, and when the trace takes it
+ *     up js_weak_arrived finds its entries in the table and marks the values of those whose
+ *     map is live;
+ *   - js_weak_settle then makes the keys nothing reached unmarked again.
+ *
+ * So a collection looks at each entry a fixed number of times, and its time grows with the
+ * entries (and the sort, n log n of the waiting ones). Marking the values and tracing until
+ * nothing changed, which this replaces, took one pass over every entry of every map for each
+ * link of a chain w.set(k1, k2), w.set(k2, k3), ...: 40,000 links made one collection four
+ * seconds, which nothing interrupts and no budget was charged for.
+ *
+ * The table cannot be made during the collection (nothing can be, see js_gc.c), so there is
+ * room in it for every weak map entry before the entry exists: weak_put grows it, two pointers
+ * an entry, where a failure is an ordinary out of memory. Like the mark stack it does not
+ * shrink.
  *
  * A weak ref keeps its target alive until the end of the current job, as V8's WeakRef does
  * (KeepDuringJob): new WeakRef(t) and deref() add the target to JsContext.weak_kept, which
@@ -43,11 +66,21 @@ typedef struct JsWeakObj {
     uint32_t pending_cap, pending_tcap; /* room in pending, in pending_tokens */
 } JsWeakObj;
 
-void   js_weak_mark(JsVm *vm, JsObject *o);     /* what it holds strongly */
+/* An entry waiting for its key (JsVm.eph) */
+typedef struct JsEphemeron {
+    JsGcCell *key;
+    JsWeakObj *map;
+} JsEphemeron;
+
+/* What it holds strongly, and for a weak map the values of the keys found live so far */
+void   js_weak_mark(JsVm *vm, JsObject *o);
 size_t js_weak_release(JsVm *vm, JsObject *o);
-/* Marks the values of live weak maps whose keys are marked; true when it marked any (the
- * collector traces, then calls it again) */
-bool   js_weak_ephemerons(JsVm *vm);
+/* The collector's three calls, in the order above: after the roots' trace; for a cell the
+ * trace takes up that is JS_MARK_ARRIVED; when the trace is done */
+void   js_weak_await(JsVm *vm);
+void   js_weak_arrived(JsVm *vm, JsGcCell *key);
+void   js_weak_settle(JsVm *vm);
+void   js_weak_vm_free(JsVm *vm); /* the table, when the VM goes */
 void   js_weak_prune(JsVm *vm);
 /* Runs pending FinalizationRegistry callbacks. True when it ran any. */
 bool   js_weak_run_cleanups(JsContext *ctx);

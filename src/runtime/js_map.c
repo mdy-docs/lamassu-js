@@ -53,16 +53,20 @@ static JsMapEntry *js_map_find(const JsMap *m, const JsString *key) {
         return NULL;
     }
     uint32_t mask = m->index_cap - 1;
-    uint32_t i = key->hash & mask;
+    uint32_t home = key->hash & mask, i = home;
+    JsMapEntry *e = NULL;
     for (;;) {
         uint32_t at = m->index[i];
         if (at == JS_MAP_EMPTY)
-            return NULL;
-        JsMapEntry *e = &m->entries[at];
-        if (e->key == key)
-            return e;
+            break;
+        if (m->entries[at].key == key) {
+            e = &m->entries[at];
+            break;
+        }
         i = (i + 1) & mask;
     }
+    js_work_probes(home, i, mask); /* keys can be chosen to share a hash (lamassu_internal.h) */
+    return e;
 }
 
 /* Rebuild with room for `ncap` entries: the live ones, packed, in order. The index comes with the
@@ -92,9 +96,10 @@ static bool js_map_grow(JsVm *vm, JsMap *m, uint32_t ncap) {
         ne[n] = *e;
         na[n] = JS_MAP_ATTRS(m)[i];
         if (nidx) {
-            uint32_t j = e->key->hash & mask;
+            uint32_t home = e->key->hash & mask, j = home;
             while (ni[j] != JS_MAP_EMPTY)
                 j = (j + 1) & mask;
+            js_work_probes(home, j, mask);
             ni[j] = n;
         }
         n++;
@@ -245,9 +250,10 @@ void js_map_sort_keys(JsMap *m) {
     memset(m->index, 0xff, (size_t)m->index_cap * sizeof *m->index);
     uint32_t mask = m->index_cap - 1;
     for (uint32_t k = 0; k < n; k++) {
-        uint32_t j = m->entries[k].key->hash & mask;
+        uint32_t home = m->entries[k].key->hash & mask, j = home;
         while (m->index[j] != JS_MAP_EMPTY)
             j = (j + 1) & mask;
+        js_work_probes(home, j, mask);
         m->index[j] = k;
     }
 }
@@ -278,9 +284,10 @@ bool js_map_set(JsVm *vm, JsMap *m, JsString *key, JsValue value) {
     }
     if (m->index_cap) {
         uint32_t mask = m->index_cap - 1;
-        uint32_t i = key->hash & mask;
+        uint32_t home = key->hash & mask, i = home;
         while (m->index[i] != JS_MAP_EMPTY)
             i = (i + 1) & mask;
+        js_work_probes(home, i, mask);
         m->index[i] = m->used;
     }
     JsMapEntry *dst = &m->entries[m->used++];

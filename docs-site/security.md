@@ -81,9 +81,12 @@ that builds a string, and a maximum array growth per operation.
 step budget proportional to subject length rather than by construction.
 Catastrophic patterns like `/(a+)+$/` raise a catchable `RangeError` instead
 of hanging. Bounded quantifiers compile to counter loops, so `/a{1000000}/` is
-a few instructions, and pattern nesting depth, program size, and live compiled
-patterns are all capped. Regex memory is allocated through the VM, so it
-counts against `heap_limit` too.
+a few instructions, and pattern nesting depth and program size are capped.
+Regex memory is allocated through the VM, so the patterns a script holds are
+bounded by `heap_limit` as its objects are, and by nothing else. A match's
+backtrack stack is that memory too, with V8's bound of its own (64 MB): a
+match that needs more throws `RangeError: Maximum call stack size exceeded`,
+as V8's does.
 
 **Enforced integrity.** `Object.freeze` and `Object.seal` are real, on every
 path that can write: property assignment, indexed array writes, `length`,
@@ -181,6 +184,16 @@ instruction is charged too, at about what the same time would buy in instruction
   (every step of the engine, and no match may take more steps than the budget has
   left), BigInt multiplication, division, `**`, parsing and printing (quadratic in the
   length, including a literal's digits at compile time) and `normalize`.
+- **What the engine does on the script's behalf:** each garbage collection, charged when
+  it is done for what it found live; and the slots a hash table's lookup passes when keys
+  collide, which is next to nothing for ordinary keys and the whole cost for keys built
+  to share a hash (in a `Map` or `Set`, or as property names).
+
+Because a collection is charged to the run it happens in, the fuel a script takes depends
+on what decides when collections come: the heap limit, the memory the VM already holds,
+and collections the host asks for. It also depends, by a few units, on where names fall in
+the engine's hash tables, which `rng_seed` changes. The same script in the same setup
+takes the same fuel every time.
 
 So a budget bounds the time a script can take, give or take a factor of two or so
 between kinds of work. A budget spent in the middle of one builtin call stops that call
@@ -251,9 +264,14 @@ better to plan around them than to be surprised:
 - **Near the limit a large buffer can be refused early.** A buffer that grows
   is refused at the limit without a collection (collections start only where
   cells are made, which is what keeps a half-built object from being freed
-  under its builder), and the collector paces itself by the room left. A
-  single buffer wanting more than about half of the free room can still be
-  refused while garbage that would have made room is uncollected.
+  under its builder). The collector paces itself by the room left, and a
+  refusal asks for a collection at the next such point, but a single buffer
+  wanting more than about half of the free room can still be refused while
+  garbage that would have made room is uncollected: the script sees
+  `Error: out of memory`, and finds the room there if it tries again.
+- **A script working in the last of its heap collects every few allocations.**
+  Each collection is charged to its fuel, so a budget stops it; a host that
+  sets a heap limit and no fuel has no such stop, and should set both.
 
 ## Going deeper
 

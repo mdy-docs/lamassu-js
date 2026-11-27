@@ -119,16 +119,14 @@ JsString *js_atoms_find(JsVm *vm, const uint16_t *units, size_t len, uint32_t ha
     if (!t->capacity)
         return NULL;
     uint32_t mask = t->capacity - 1;
-    uint32_t i = hash & mask;
-    for (;;) {
-        JsString *s = t->slots[i];
-        if (s == NULL)
-            return NULL;
-        if (s != JS_MAP_TOMBSTONE && s->hash == hash && s->length == len &&
-            memcmp(s->units, units, len * sizeof(uint16_t)) == 0)
-            return s;
+    uint32_t home = hash & mask, i = home;
+    JsString *s;
+    while ((s = t->slots[i]) != NULL &&
+           (s == JS_MAP_TOMBSTONE || s->hash != hash || s->length != len ||
+            memcmp(s->units, units, len * sizeof(uint16_t)) != 0))
         i = (i + 1) & mask;
-    }
+    js_work_probes(home, i, mask); /* strings can be chosen to share a hash (lamassu_internal.h) */
+    return s;
 }
 
 static bool js_atoms_grow(JsVm *vm, uint32_t ncap) {
@@ -142,9 +140,10 @@ static bool js_atoms_grow(JsVm *vm, uint32_t ncap) {
         JsString *s = t->slots[i];
         if (!s || s == JS_MAP_TOMBSTONE)
             continue;
-        uint32_t j = s->hash & mask;
+        uint32_t home = s->hash & mask, j = home;
         while (ns[j])
             j = (j + 1) & mask;
+        js_work_probes(home, j, mask);
         ns[j] = s;
     }
     js_realloc_raw(vm, t->slots, (size_t)t->capacity * sizeof *ns, 0);
@@ -164,9 +163,10 @@ static bool js_atoms_insert(JsVm *vm, JsString *s) {
             return false;
     }
     uint32_t mask = t->capacity - 1;
-    uint32_t i = s->hash & mask;
+    uint32_t home = s->hash & mask, i = home;
     while (t->slots[i] && t->slots[i] != JS_MAP_TOMBSTONE)
         i = (i + 1) & mask;
+    js_work_probes(home, i, mask);
     if (t->slots[i] == NULL)
         t->used++;
     t->slots[i] = s;
@@ -205,16 +205,13 @@ void js_atoms_remove(JsVm *vm, JsString *s) {
     if (!t->capacity)
         return;
     uint32_t mask = t->capacity - 1;
-    uint32_t i = s->hash & mask;
-    for (;;) {
-        if (t->slots[i] == s) {
-            t->slots[i] = JS_MAP_TOMBSTONE;
-            t->count--;
-            return;
-        }
-        if (t->slots[i] == NULL)
-            return; /* not present; nothing to do */
+    uint32_t home = s->hash & mask, i = home;
+    while (t->slots[i] != s && t->slots[i] != NULL)
         i = (i + 1) & mask;
+    js_work_probes(home, i, mask);
+    if (t->slots[i] == s) { /* else not present; nothing to do */
+        t->slots[i] = JS_MAP_TOMBSTONE;
+        t->count--;
     }
 }
 

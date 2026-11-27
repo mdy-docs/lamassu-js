@@ -6,6 +6,8 @@
 
 #include "lamassu.h"
 #include "lamassu_compile.h"
+#include "lamassu_internal.h" /* the collector's table of weak map entries (weak_table_sound) */
+#include "js_weak.h"
 
 static int checks_run;
 static int checks_failed;
@@ -3171,6 +3173,21 @@ static void test_normalize(void) {
        "forms => [[\"1e9b 323\",\"17f 323 307\",\"1e69\",\"73 323 307\"],[\"fb01\",\"fb01\",\"66 69\",\"66 69\"],[\"ac01\",\"1100 1161 11a8\",\"ac01\",\"1100 1161 11a8\"],[\"ac01\",\"1100 1161 11a8\",\"ac01\",\"1100 1161 11a8\"],[\"e9\",\"65 301\",\"e9\",\"65 301\"],[\"c5\",\"41 30a\",\"c5\",\"41 30a\"],[\"3a9\",\"3a9\",\"3a9\",\"3a9\"],[\"78 323 302 301\",\"78 323 302 301\",\"78 323 302 301\",\"78 323 302 301\"],[\"d800 301\",\"d800 301\",\"d800 301\",\"d800 301\"],[\"301 300 61\",\"301 300 61\",\"301 300 61\",\"301 300 61\"],[\"\",\"\",\"\",\"\"]]\ndefault => [true,true]\nbad form => RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD.\nnull form => RangeError: The normalization form should be one of NFC, NFD, NFKC, NFKD.\nobj form => 2\nnull this => TypeError: String.prototype.normalize called on null or undefined\nnum this => \"123\"\nsame => true\nlength => 0\nlong => 1500");
 }
 
+/* What the collector's table of waiting weak map entries promises between collections
+ * (js_weak.h): room for every entry there is, nothing left in it, and no cell left marked. */
+static bool weak_table_sound(const JsVm *vm) {
+    size_t n = 0;
+    for (const JsWeakObj *w = vm->weak_list; w; w = w->weak_next)
+        if (w->obj.obj_kind == JS_OBJ_WEAKMAP)
+            n += w->count;
+    if (n != vm->weak_entries || vm->eph_cap < n || vm->eph_len != 0)
+        return false;
+    for (const JsGcCell *c = vm->cells; c; c = c->next)
+        if (c->mark != JS_MARK_NONE)
+            return false;
+    return true;
+}
+
 /* Runs the modules STEPS in one VM, in turn, collecting and draining the job queue between them
  * (where a host's event loop would let the collector run and FinalizationRegistry callbacks with
  * it); returns the last one's result. */
@@ -3196,6 +3213,10 @@ static char *run_steps(const char *const *steps, int n, bool stress) {
         JsValue p = js_run_module(ctx, fn);
         js_gc_protect(vm, &p);
         js_gc_collect(vm);
+        if (!weak_table_sound(vm)) {
+            checks_failed++;
+            fprintf(stderr, "FAIL weak table after: %s\n", steps[i]);
+        }
         js_run_jobs(ctx);
         JsValue res = js_promise_result(p);
         js_gc_protect(vm, &res);
@@ -3263,6 +3284,68 @@ static void test_weak(void) {
         "b.get(a.get(k1)).deep;",
     };
     steps_eq(chain, 2, "7");
+    /* An entry is settled by whichever of its key and its map the collector finds later, in
+     * whatever order (js_weak.h). A long chain through one map, each key held only by the entry
+     * before it and the entries in the order that takes longest: all of it lives while its head
+     * does, and all of it goes with the head. */
+    const char *links[] = {
+        "globalThis.w = new WeakMap(); (() => { const ks = [{}]; for (let k = 1; k < 300; k++) ks.push({ n: k });"
+        " for (let k = 298; k >= 0; k--) w.set(ks[k], ks[k + 1]); globalThis.head = ks[0];"
+        " globalThis.mid = new WeakRef(ks[150]); globalThis.last = new WeakRef(ks[299]); })(); 0;",
+        "let o = head, n = 0; while (w.has(o)) { o = w.get(o); n++; } [n, o.n, mid.deref().n, last.deref() === o].join();",
+        "globalThis.head = null; 0;",
+        "[String(mid.deref()), String(last.deref())].join();",
+    };
+    steps_eq(links, 2, "299,299,150,true");
+    steps_eq(links, 4, "undefined,undefined");
+    /* a map reached only through another map's value, a key reached only through a value, and a
+     * map nothing reaches whose key lives: its value does not */
+    const char *nested[] = {
+        "globalThis.outer = new WeakMap(); globalThis.k1 = {};"
+        "(() => { const inner = new WeakMap(), k2 = { id: 2 }, k3 = { id: 3 }; outer.set(k1, { inner, k2 });"
+        " inner.set(k3, { deep: 9 }); inner.set(k2, k3);"
+        " const dead = new WeakMap(), dv = { d: 1 }; dead.set(k1, dv); globalThis.dref = new WeakRef(dv); })(); 0;",
+        "const h = outer.get(k1); [h.inner.get(h.inner.get(h.k2)).deep, String(dref.deref())].join();",
+    };
+    steps_eq(nested, 2, "9,undefined");
+    /* one key in several maps, reached only through a third map's value: every live map's entry
+     * is settled when the key is found, a dead map's is not, and all go with the key */
+    const char *shared[] = {
+        "globalThis.m1 = new WeakMap(); globalThis.m2 = new WeakMap(); globalThis.hold = new WeakMap();"
+        "globalThis.root = {};"
+        "(() => { const k = { k: 1 }; hold.set(root, k); m1.set(k, { a: 1 }); m2.set(k, { b: 2 });"
+        " const m3 = new WeakMap(), v3 = {}; m3.set(k, v3); globalThis.r3 = new WeakRef(v3);"
+        " globalThis.rk = new WeakRef(k); globalThis.r1 = new WeakRef(m1.get(k)); })(); 0;",
+        "const k = hold.get(root); [m1.get(k).a, m2.get(k).b, String(r3.deref()), rk.deref() === k].join();",
+        "hold.delete(root); 0;",
+        "[String(rk.deref()), String(r1.deref())].join();",
+    };
+    steps_eq(shared, 2, "1,2,undefined,true");
+    steps_eq(shared, 4, "undefined,undefined");
+    /* a cycle through two maps holds nothing; a value that is the key of another map's entry
+     * keeps that entry's value, a string among them (a cell with nothing to trace) */
+    const char *across[] = {
+        "globalThis.a = new WeakMap(); globalThis.b = new WeakMap(); globalThis.live = {};"
+        "(() => { const p = {}, q = {}; a.set(p, q); b.set(q, p); globalThis.rp = new WeakRef(p);"
+        " const x = { x: 1 }, y = { y: 2 }; a.set(live, x); b.set(x, y); a.set(y, 'str' + 1);"
+        " globalThis.ry = new WeakRef(y); })(); 0;",
+        "[String(rp.deref()), a.get(b.get(a.get(live))), ry.deref().y].join();",
+    };
+    steps_eq(across, 2, "undefined,str1,2");
+    /* entries set, deleted and set again in maps that live and maps that die with their
+     * entries: the table has room for what there is, whatever went before (weak_table_sound) */
+    const char *churn[] = {
+        "globalThis.ms = []; globalThis.ks = []; for (let i = 0; i < 40; i++) ks.push({ i });"
+        "for (let r = 0; r < 6; r++) { const m = new WeakMap(); for (const k of ks) m.set(k, { r });"
+        " for (let i = 0; i < 40; i += 2) m.delete(ks[i]);"
+        " for (let i = 0; i < 40; i += 4) m.set(ks[i], ks[(i + 1) % 40]); if (r % 2) ms.push(m); }"
+        "ks.length = 20; 0;",
+        "ms.map((m) => ks.filter((k) => m.has(k)).length).join();",
+        "ms.length = 1; ks.length = 5; 0;",
+        "[ms.length, ks.filter((k) => ms[0].has(k)).length, ms[0].get(ks[0]).i].join();",
+    };
+    steps_eq(churn, 2, "15,15,15");
+    steps_eq(churn, 4, "1,4,1");
     /* unregister: no callback; a callback that throws does not stop the others; one that queues a
      * job has it run in the same drain */
     const char *unreg[] = {

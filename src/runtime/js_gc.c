@@ -62,36 +62,61 @@ static bool js_mark_push(JsVm *vm, JsGcCell *c) {
     return true;
 }
 
-void js_gc_mark_cell(JsVm *vm, JsGcCell *c) {
-    if (!c || c->mark)
-        return;
-    c->mark = 1;
+/* C, which is not marked live, is: counted, and pushed if it has parts to look through. One
+ * that a weak map's entries wait on (JS_MARK_AWAITED) becomes JS_MARK_ARRIVED by the same bit,
+ * and its entries are looked up when the trace takes it (keys are objects, functions and
+ * promises, none of them a leaf). */
+static void mark_new(JsVm *vm, JsGcCell *c) {
+    c->mark |= JS_MARK_LIVE;
+    vm->gc_marked++;
     /* strings, bytecode buffers and BigInts have no children */
     if (c->kind != JS_KIND_STRING && c->kind != JS_KIND_BYTECODE && c->kind != JS_KIND_BIGINT)
         js_mark_push(vm, c);
 }
 
-void js_gc_mark_value(JsVm *vm, JsValue v) {
+/* The two every row of the trace goes through, a value at a time: small enough to stay in its
+ * loops, where a call a value was half as much again for an array of numbers */
+static inline void mark_cell(JsVm *vm, JsGcCell *c) {
+    if (c && !(c->mark & JS_MARK_LIVE))
+        mark_new(vm, c);
+}
+
+static inline void mark_value(JsVm *vm, JsValue v) {
     if (js_value_is_cell(v))
-        js_gc_mark_cell(vm, js_value_cell(v));
+        mark_cell(vm, js_value_cell(v));
+}
+
+void js_gc_mark_cell(JsVm *vm, JsGcCell *c) {
+    mark_cell(vm, c);
+}
+
+void js_gc_mark_value(JsVm *vm, JsValue v) {
+    mark_value(vm, v);
 }
 
 static void js_gc_trace(JsVm *vm) {
     while (vm->mark_len) {
         JsGcCell *c = vm->mark_stack[--vm->mark_len];
+        vm->gc_traced++;
+        if (c->mark == JS_MARK_ARRIVED) {
+            c->mark = JS_MARK_LIVE;
+            js_weak_arrived(vm, c);
+        }
         switch ((JsGcKind)c->kind) {
         case JS_KIND_OBJECT: {
             JsObject *o = (JsObject *)c;
+            /* the empty slots are passed over too */
+            vm->gc_visits += 5 * (size_t)o->props.capacity + o->elem_count;
             for (uint32_t i = 0; i < o->props.capacity; i++) {
                 JsMapEntry *e = &o->props.entries[i];
                 if (e->key && e->key != JS_MAP_TOMBSTONE) {
-                    js_gc_mark_cell(vm, &e->key->gc);
-                    js_gc_mark_value(vm, e->value);
+                    mark_cell(vm, &e->key->gc);
+                    mark_value(vm, e->value);
                 }
             }
             for (uint32_t i = 0; i < o->elem_count; i++)
-                js_gc_mark_value(vm, o->elems[i]);
-            js_gc_mark_value(vm, o->proto);
+                mark_value(vm, o->elems[i]);
+            mark_value(vm, o->proto);
 #ifdef LAMASSU_HAS_REGEX
             if (o->obj_kind == JS_OBJ_REGEXP)
                 js_regexp_mark(vm, o);
@@ -106,28 +131,30 @@ static void js_gc_trace(JsVm *vm) {
                 js_weak_mark(vm, o);
             if (o->obj_kind == JS_OBJ_ERROR) {
                 JsErrorObject *e = (JsErrorObject *)o;
-                js_gc_mark_value(vm, e->stack);
+                vm->gc_visits += 2 * (size_t)e->frame_count;
+                mark_value(vm, e->stack);
                 if (e->origin_spec)
-                    js_gc_mark_cell(vm, &e->origin_spec->gc);
+                    mark_cell(vm, &e->origin_spec->gc);
                 for (uint32_t i = 0; i < e->frame_count; i++) {
-                    js_gc_mark_value(vm, e->frames[i].fn);
-                    js_gc_mark_value(vm, e->frames[i].receiver);
+                    mark_value(vm, e->frames[i].fn);
+                    mark_value(vm, e->frames[i].receiver);
                 }
             }
             break;
         }
         case JS_KIND_FUNCTION: {
             JsFunctionCell *f = (JsFunctionCell *)c;
+            vm->gc_visits += f->const_count;
             for (uint32_t i = 0; i < f->const_count; i++)
-                js_gc_mark_value(vm, f->consts[i]);
+                mark_value(vm, f->consts[i]);
             if (f->name)
-                js_gc_mark_cell(vm, &f->name->gc);
+                mark_cell(vm, &f->name->gc);
             if (f->source)
-                js_gc_mark_cell(vm, &f->source->gc);
+                mark_cell(vm, &f->source->gc);
             if (f->debug_name)
-                js_gc_mark_cell(vm, &f->debug_name->gc);
+                mark_cell(vm, &f->debug_name->gc);
             if (f->module)
-                js_gc_mark_cell(vm, &f->module->gc);
+                mark_cell(vm, &f->module->gc);
             break;
         }
         case JS_KIND_MODULE:
@@ -135,87 +162,91 @@ static void js_gc_trace(JsVm *vm) {
             break;
         case JS_KIND_FIBER: {
             JsFiber *fb = (JsFiber *)c;
+            vm->gc_visits += (size_t)fb->sp + fb->frame_count + 2 * (size_t)fb->trace_count;
             for (uint32_t i = 0; i < fb->sp; i++)
-                js_gc_mark_value(vm, fb->stack[i]);
+                mark_value(vm, fb->stack[i]);
             for (uint32_t i = 0; i < fb->frame_count; i++)
-                js_gc_mark_cell(vm, &fb->frames[i].closure->gc);
+                mark_cell(vm, &fb->frames[i].closure->gc);
             for (JsUpvalue *uv = fb->open_upvals; uv; uv = uv->next_open)
-                js_gc_mark_cell(vm, &uv->gc);
+                mark_cell(vm, &uv->gc);
             if (fb->caller)
-                js_gc_mark_cell(vm, &fb->caller->gc);
+                mark_cell(vm, &fb->caller->gc);
             if (fb->result_promise)
-                js_gc_mark_cell(vm, &fb->result_promise->gc);
-            js_gc_mark_value(vm, fb->error);
+                mark_cell(vm, &fb->result_promise->gc);
+            mark_value(vm, fb->error);
             for (uint32_t i = 0; i < fb->trace_count; i++) {
-                js_gc_mark_value(vm, fb->trace[i].specifier);
-                js_gc_mark_value(vm, fb->trace[i].function);
+                mark_value(vm, fb->trace[i].specifier);
+                mark_value(vm, fb->trace[i].function);
             }
             break;
         }
         case JS_KIND_TRACE: {
             JsTrace *t = (JsTrace *)c;
+            vm->gc_visits += 2 * (size_t)t->count;
             for (uint32_t i = 0; i < t->count; i++) {
-                js_gc_mark_value(vm, t->frames[i].specifier);
-                js_gc_mark_value(vm, t->frames[i].function);
+                mark_value(vm, t->frames[i].specifier);
+                mark_value(vm, t->frames[i].function);
             }
             break;
         }
         case JS_KIND_PROMISE: {
             JsPromise *p = (JsPromise *)c;
-            js_gc_mark_value(vm, p->value);
+            mark_value(vm, p->value);
             if (p->trace)
-                js_gc_mark_cell(vm, &p->trace->gc);
+                mark_cell(vm, &p->trace->gc);
             if (p->props)
-                js_gc_mark_cell(vm, &p->props->gc);
-            js_gc_mark_value(vm, p->own_proto);
+                mark_cell(vm, &p->props->gc);
+            mark_value(vm, p->own_proto);
             for (JsReaction *rx = p->reactions; rx; rx = rx->next) {
-                js_gc_mark_value(vm, rx->on_fulfilled);
-                js_gc_mark_value(vm, rx->on_rejected);
+                vm->gc_visits += 4;
+                mark_value(vm, rx->on_fulfilled);
+                mark_value(vm, rx->on_rejected);
                 if (rx->result)
-                    js_gc_mark_cell(vm, &rx->result->gc);
+                    mark_cell(vm, &rx->result->gc);
                 if (rx->fiber)
-                    js_gc_mark_cell(vm, &rx->fiber->gc);
+                    mark_cell(vm, &rx->fiber->gc);
             }
             break;
         }
         case JS_KIND_CLOSURE: {
             JsClosure *cl = (JsClosure *)c;
-            js_gc_mark_cell(vm, &cl->fn->gc);
-            js_gc_mark_value(vm, cl->this_val);
-            js_gc_mark_value(vm, cl->prototype);
+            mark_cell(vm, &cl->fn->gc);
+            mark_value(vm, cl->this_val);
+            mark_value(vm, cl->prototype);
             if (cl->props)
-                js_gc_mark_cell(vm, &cl->props->gc);
+                mark_cell(vm, &cl->props->gc);
             if (cl->name)
-                js_gc_mark_cell(vm, &cl->name->gc);
-            js_gc_mark_value(vm, cl->own_proto);
+                mark_cell(vm, &cl->name->gc);
+            mark_value(vm, cl->own_proto);
+            vm->gc_visits += cl->n_upvals;
             for (uint16_t i = 0; i < cl->n_upvals; i++) {
                 if (cl->upvals[i])
-                    js_gc_mark_cell(vm, &cl->upvals[i]->gc);
+                    mark_cell(vm, &cl->upvals[i]->gc);
             }
             break;
         }
         case JS_KIND_UPVALUE: {
             JsUpvalue *uv = (JsUpvalue *)c;
-            js_gc_mark_value(vm, uv->closed);
+            mark_value(vm, uv->closed);
             /* while open, the live value sits in the fiber's stack */
             if (uv->open)
-                js_gc_mark_cell(vm, &uv->fiber->gc);
+                mark_cell(vm, &uv->fiber->gc);
             break;
         }
         case JS_KIND_NATIVE: {
             JsNative *nf = (JsNative *)c;
             if (nf->name)
-                js_gc_mark_cell(vm, &nf->name->gc);
+                mark_cell(vm, &nf->name->gc);
             if (nf->statics)
-                js_gc_mark_cell(vm, &nf->statics->gc);
+                mark_cell(vm, &nf->statics->gc);
             if (nf->props)
-                js_gc_mark_cell(vm, &nf->props->gc);
-            js_gc_mark_value(vm, nf->prototype);
+                mark_cell(vm, &nf->props->gc);
+            mark_value(vm, nf->prototype);
             if (nf->parent)
-                js_gc_mark_cell(vm, &nf->parent->gc);
-            js_gc_mark_value(vm, nf->own_proto);
+                mark_cell(vm, &nf->parent->gc);
+            mark_value(vm, nf->own_proto);
             if (nf->is_bound)
-                js_gc_mark_value(vm, nf->bound);
+                mark_value(vm, nf->bound);
             break;
         }
         case JS_KIND_STRING:
@@ -329,6 +360,16 @@ void js_gc_free_cell(JsVm *vm, JsGcCell *c, bool remove_atoms) {
     js_realloc_raw(vm, c, size, 0);
 }
 
+/* The collection is over: what it marked is charged to the budget that is running, if one is
+ * (JS_WORK_MARK). Not under gc_stress, which collects at every cell to find what is not rooted
+ * and is no measure of what a script costs. */
+static void gc_done(JsVm *vm) {
+    vm->gc_running = false;
+    if (!vm->gc_stress)
+        js_work((uint64_t)vm->gc_marked * JS_WORK_MARK + (uint64_t)vm->gc_traced * JS_WORK_TRACE +
+                (uint64_t)vm->gc_visits * JS_WORK_SLOT);
+}
+
 void js_gc_collect(JsVm *vm) {
     /* Suspended after a root-array allocation failure: somewhere up the C stack
      * a live value is unrooted, so tracing would free something still in use.
@@ -336,8 +377,11 @@ void js_gc_collect(JsVm *vm) {
     if (vm->gc_running || vm->gc_suspended)
         return;
     vm->gc_running = true;
+    vm->gc_wanted = false;
     vm->mark_overflow = false;
+    vm->gc_marked = vm->gc_traced = vm->gc_visits = 0;
 
+    vm->gc_visits += vm->roots_len;
     for (size_t i = 0; i < vm->roots_len; i++)
         js_gc_mark_value(vm, *vm->roots[i]);
     for (JsContext *ctx = vm->contexts; ctx; ctx = ctx->next) {
@@ -403,6 +447,7 @@ void js_gc_collect(JsVm *vm) {
             js_gc_mark_cell(vm, &ctx->fiber->gc);
         for (uint32_t i = 0; i < ctx->fiber_pool_n; i++)
             js_gc_mark_cell(vm, &ctx->fiber_pool[i]->gc);
+        vm->gc_visits += 2 * (size_t)ctx->error_trace_count;
         for (uint32_t i = 0; i < ctx->error_trace_count; i++) {
             js_gc_mark_value(vm, ctx->error_trace[i].specifier);
             js_gc_mark_value(vm, ctx->error_trace[i].function);
@@ -431,6 +476,7 @@ void js_gc_collect(JsVm *vm) {
             js_gc_mark_cell(vm, &ctx->callsite_proto->gc);
         for (const JsFrameRoot *fr = ctx->frame_roots; fr; fr = fr->next)
             for (uint32_t i = 0; i < fr->count; i++) {
+                vm->gc_visits += 2;
                 js_gc_mark_value(vm, fr->frames[i].fn);
                 js_gc_mark_value(vm, fr->frames[i].receiver);
             }
@@ -440,6 +486,7 @@ void js_gc_collect(JsVm *vm) {
         /* the natives running now: their receivers and arguments (the callee is on its caller's
          * stack, or held by the host) */
         for (const JsNativeAct *a = ctx->native_act; a; a = a->outer) {
+            vm->gc_visits += (size_t)a->argc + a->nkeep + 2;
             js_gc_mark_cell(vm, (JsGcCell *)&a->nf->gc);
             js_gc_mark_value(vm, a->this_val);
             for (uint32_t i = 0; i < a->argc; i++)
@@ -450,18 +497,24 @@ void js_gc_collect(JsVm *vm) {
     }
     js_gc_mark_jobs(vm);
     js_gc_trace(vm);
-    /* a live weak map's value lives while its key does: mark, trace, until nothing changes */
-    while (!vm->mark_overflow && js_weak_ephemerons(vm))
+    /* A live weak map's value lives while its key does. The values of keys found live by now
+     * are marked, the other entries wait by their keys, and the trace of what was marked looks
+     * up the entries of each key it reaches (js_weak.h). */
+    if (!vm->mark_overflow) {
+        js_weak_await(vm);
         js_gc_trace(vm);
+    }
 
     if (vm->mark_overflow) {
+        vm->eph_len = 0;
         for (JsGcCell *c = vm->cells; c; c = c->next)
             c->mark = 0;
         vm->gc_threshold = (vm->bytes_live + vm->external_bytes) * 2;
-        vm->gc_running = false;
+        gc_done(vm);
         return;
     }
 
+    js_weak_settle(vm); /* the keys nothing reached are plain dead cells again */
     /* the weak list of live collection iterators loses what is about to be swept */
     js_iter_prune(vm);
     js_weak_prune(vm); /* and weak collections, refs and registries their dead entries */
@@ -487,25 +540,28 @@ void js_gc_collect(JsVm *vm) {
     if (vm->heap_limit) {
         /* Under a heap limit a block that grows is refused when there is no room, without a
          * collection (see realloc_impl), so garbage must not be left to fill the room: the next
-         * cycle comes when half of what is free now has been used. Close to the limit that would
-         * be a collection every few cells, so the step has a floor, and past it the limit is
-         * met first, as it always was. */
+         * cycle comes when half of what is free now has been used. Close to the limit that is
+         * a collection every few cells, each of which is charged what it marks (gc_done): a
+         * script that works in the last of its heap pays for it. The step had a floor once, a
+         * thirty-second of the limit, because nothing paid; with less than that free the limit
+         * was then met before the threshold, and a block was refused for want of room that
+         * garbage was standing in. */
         size_t used = vm->bytes_held - spare;
         size_t step = (vm->heap_limit > used ? vm->heap_limit - used : 0) / 2;
-        if (step < vm->heap_limit / 32)
-            step = vm->heap_limit / 32;
         size_t now = vm->bytes_live + vm->external_bytes;
         if (vm->gc_threshold - now > step)
             vm->gc_threshold = now + step;
     }
-    vm->gc_running = false;
+    gc_done(vm);
 }
 
-void js_gc_maybe(JsVm *vm) {
-    if (vm->gc_running)
-        return;
-    if (vm->gc_stress || vm->bytes_live + vm->external_bytes >= vm->gc_threshold)
-        js_gc_collect(vm);
+bool js_gc_maybe(JsVm *vm) {
+    if (vm->gc_running || vm->gc_suspended)
+        return false;
+    if (!vm->gc_stress && !vm->gc_wanted && vm->bytes_live + vm->external_bytes < vm->gc_threshold)
+        return false;
+    js_gc_collect(vm);
+    return true;
 }
 
 /* Makes C, SIZE bytes just allocated, a cell of the heap; frees it and gives NULL when the mark
@@ -531,12 +587,14 @@ JsGcCell *js_gc_new_cell_quiet(JsVm *vm, JsGcKind kind, size_t size) {
  * holds, on a budget that is spent, was most of the time a spent call took to come back.
  */
 JsGcCell *js_gc_new_cell(JsVm *vm, JsGcKind kind, size_t size) {
-    js_gc_maybe(vm);
+    bool collected = js_gc_maybe(vm);
     JsGcCell *c = js_gc_new_cell_quiet(vm, kind, size);
-    if (!c && !js_work_spent()) {
+    if (!c && !collected && !js_work_spent()) {
         js_gc_collect(vm);
         c = js_gc_new_cell_quiet(vm, kind, size);
     }
+    if (!c)
+        vm->gc_wanted = false; /* refused with nothing left to collect: no reason for another */
     return c;
 }
 

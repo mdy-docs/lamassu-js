@@ -236,6 +236,7 @@ static bool map_entries(JsContext *ctx, JsValue tv, const JsValue *args, int arg
 
 void js_mapobj_mark(JsVm *vm, JsObject *o) {
     JsMapObj *m = (JsMapObj *)o;
+    vm->gc_visits += 4 * (size_t)m->used;
     for (uint32_t i = 0; i < m->used; i++) {
         js_gc_mark_value(vm, m->keys[i]); /* a tombstone is no cell */
         js_gc_mark_value(vm, m->values[i]);

@@ -198,6 +198,17 @@ Supported, ECMAScript-flavored, via a dedicated backtracking VM
 compiled into the engine. Catastrophic backtracking is bounded by an
 engine-side step budget — a pathological pattern throws a catchable
 `RangeError: regular expression step budget exhausted` instead of hanging.
+The budget grows with the subject, so it also stops some matches V8 would
+finish slowly: an unanchored `/[a-z]+\d/` over two thousand letters with no
+digit is quadratic, and throws here.
+
+A match's backtrack stack has V8's bound, 64 MB, and throws V8's
+`RangeError: Maximum call stack size exceeded` past it. A greedy quantifier
+over one character or one class (`[a-z]+`, `.*`, `\w{3,}`) needs one entry
+however far it runs, so `/^[a-z]+$/` matches a subject of any length; a loop
+over a group or a capture needs one a repetition and meets the bound some
+hundreds of thousands of repetitions in, where V8 matches the ones whose body
+has a fixed length (`/^(?:[a-z][a-z])+$/`) without a stack.
 
 ## Explicit non-goals
 
