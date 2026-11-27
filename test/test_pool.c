@@ -293,10 +293,17 @@ static void test_limit(size_t lead) {
     size_t na = fill(vm, 32, &a);
     CHECK(na * 32 > room * 3 / 4); /* most of the room is blocks, not the pool's own */
     CHECK(js_vm_held_bytes(vm) == h.live && h.live <= limit);
-    CHECK(js_realloc_raw(vm, NULL, 0, 48) == NULL);
+    /* Another size gets what a page already of that size has left, which is nothing unless one
+     * of the VM's own blocks opened such a page (none does where a pointer is 8 bytes, one does
+     * where it is 4), and nothing from the host */
+    size_t held = js_vm_held_bytes(vm);
+    size_t nb = fill(vm, 48, &b);
+    CHECK(nb * 48 < PAGE);
+    CHECK(js_vm_held_bytes(vm) == held);
+    CHECK(drain(vm, 48, b, nb));
     CHECK(js_realloc_raw(vm, NULL, 0, 4000) == NULL);
     CHECK(drain(vm, 32, a, na));
-    size_t nb = fill(vm, 48, &b); /* the same pages, another size */
+    nb = fill(vm, 48, &b); /* the same pages, another size */
     CHECK(nb * 48 > room * 3 / 4);
     CHECK(js_vm_held_bytes(vm) == h.live && h.live <= limit);
     CHECK(drain(vm, 48, b, nb));
@@ -369,8 +376,9 @@ static void *watch_realloc(void *ud, void *ptr, size_t old_size, size_t new_size
     return p;
 }
 
-/* Runs SRC as a module: RAN to its end, FAILED with an error, or THREW a string (the scripts
- * here do that for a wrong result, where being out of memory throws an Error). */
+/* Runs SRC as a module: RAN to its end, FAILED with an error, or THREW a string of its own (the
+ * scripts here do that for a wrong result). Being out of memory throws an Error, or the VM's one
+ * string for it where there is no memory for the Error either: that is FAILED too. */
 enum { FAILED, RAN, THREW };
 
 static int run(JsContext *ctx, const char *src) {
@@ -392,8 +400,15 @@ static int run(JsContext *ctx, const char *src) {
     int how = FAILED;
     if (js_is_promise(p) && js_promise_state(p) == 1)
         how = RAN;
-    else if (js_is_promise(p) && js_is_string(js_promise_result(p)))
-        how = THREW;
+    else if (js_is_promise(p) && js_is_string(js_promise_result(p))) {
+        static const char oom[] = "out of memory";
+        size_t n;
+        const uint16_t *units = js_string_units(js_promise_result(p), &n);
+        bool same = n == sizeof oom - 1;
+        for (size_t i = 0; same && i < n; i++)
+            same = units[i] == (uint16_t)oom[i];
+        how = same ? FAILED : THREW;
+    }
     js_gc_unprotect(vm, &p);
     js_gc_unprotect(vm, &fn);
     return how;

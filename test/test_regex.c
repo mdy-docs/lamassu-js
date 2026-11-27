@@ -502,8 +502,10 @@ static void test_deep_matches(void) {
        "let n = ''; try { s.replace(re, ''); } catch (e) { n = e.name; }"
        "m + '|' + n + '|' + re.test('abc') + '|' + re.test(s.slice(0, 8000)) + '|' + re.exec('hgx');",
        "RangeError: Maximum call stack size exceeded|RangeError|true|true|null");
-    /* not a search's every start position in turn, which was the step budget's error instead */
-    err("/[a-z]+\\d/.exec('abcdefgh'.repeat(150000));", "RangeError: Maximum call stack size exceeded");
+    /* not a search's every start position in turn, which was the step budget's error instead
+     * (the run is long enough for the bound where an entry is 56 bytes and where, a pointer
+     * being 4, it is smaller) */
+    err("/[a-z]+\\d/.exec('abcdefgh'.repeat(300000));", "RangeError: Maximum call stack size exceeded");
     /* a heap limit below the stack's bound refuses first, and that is out of memory */
     run_heap_limit = 24u << 20;
     err("/^[a-z]+$/.test('abcdefgh'.repeat(75000));", "Error: out of memory");
