@@ -1239,6 +1239,21 @@ static inline bool js_work_ahead(uint64_t bytes) {
  * counting here), and one of a number's digits read and converted (about 2.5 ns) */
 #define JS_WORK_UNIT 3u
 #define JS_WORK_DIGIT 8u
+/* A number read or written where one rounding will not do, whose cost is the number's size and
+ * not any length a script sees (js_number.c, fdlibm/floatscan.c). The exact reading
+ * (js_k_decimal: any text whose digits or exponent the quick product cannot hold) is about 80 ns
+ * entered and 2.5 ns for each word of its number each pass of its scaling goes over, 13 µs for
+ * 1e308; the C library's digits of a double (sci_digits, snprintf's %.25e) 500 ns and one more
+ * for each power of two the double is from 1. The shortest digits that read back
+ * (Number::toString of anything but an integer) are one of the second, some five candidates
+ * rounded out of it (160 ns for the five) and as many readings, quick ones or exact as the
+ * candidate is: 0.7 µs for 0.1 and 70 for 1e308, which a few units of fuel bought before these
+ * were counted: thirty million units, 78 ms of instructions, were 44 s of String(1e308). */
+#define JS_WORK_DECIMAL 240u
+#define JS_WORK_LIMB 8u
+#define JS_WORK_PRINTF 1500u
+#define JS_WORK_PRINTF_EXP 3u
+#define JS_WORK_SHORTEST 480u
 /* A native entered, by whatever calls it: the record of the call made and taken down and the
  * native's own reading of its receiver and arguments, about 10 ns where the instruction that
  * calls it pays for 2.6 (`f(k)` with f = Math.abs is three instructions and 15.6 ns more than

@@ -18,6 +18,11 @@
  *     of time, so it is measured against the same call's own time on an ample budget and with
  *     room: what fails it is a call that runs to its end, not one that is a little late.
  *
+ * A third is claimed of the conversions between numbers and their text, whose work is in the
+ * number's size and not in any length (five units of "1e308" are 13 µs of exact arithmetic, and
+ * the shortest digits of a double that large five such readings): a unit of their fuel buys no
+ * more time than a few of a loop's instructions.
+ *
  * WORK_TABLE=1 in the environment prints every case's numbers (fuel at both sizes, time for a
  * unit of fuel, the longest a spent budget ran on), which is also the calibration's record:
  * a unit should buy about what an instruction costs, a few nanoseconds.
@@ -225,14 +230,14 @@ static void check(const Case *c, bool square) {
 #define STR "const s = 'x'.repeat($N), s2 = 'x'.repeat($N), y = s + 'y';"
 /* Keys chosen to share a hash, which a script can do: the hashes are fixed functions of the
  * keys. Numbers whose bits js_bits_hash (js_valindex.h) takes to one value, by running it
- * backwards (each shift-xor is its own inverse, each multiplier has one, and the bits are a
- * double's); and
+ * backwards (the multiplier has an inverse, the fold of the halves is its own, and the bits are
+ * a double's); and
  * strings with one FNV-1a hash under the seed a VM has unless its host gives one, twelve pairs
  * of two units that leave the hash they start from the same, a string for each choice among
  * them. Every one lands on the same slot of any table and is found behind all those before it. */
-#define SAME_NUMS "const ks = []; { const M = (1n << 64n) - 1n, u = (x) => x ^ x >> 33n;" \
+#define SAME_NUMS "const ks = []; { const M = (1n << 64n) - 1n;" \
     " for (let j = 1n; ks.length < $N; j++) {" \
-    " const b = u(u(u(j << 32n | 0x12345678n) * 0x9cb4b2f8129337dbn & M) * 0x4f74430c22a54005n & M)," \
+    " const x = (0x12345678n << 32n | j) * 0xf1de83e19937733dn & M, b = x ^ x >> 32n," \
     " e = Number(b >> 52n & 0x7ffn); if (e > 0 && e < 2047) ks.push((b >> 63n ? -1 : 1) *" \
     " (Number(b & 0xfffffffffffffn) / 4503599627370496 + 1) * 2 ** (e - 1023)); } }"
 #define SAME_STRS "const ks = []; { const P = 16777619, prs = []; let h = 2166136261 | 0;" \
@@ -654,6 +659,82 @@ static const Case squares[] = {
     {SAME_STRS, "const o = Object.fromEntries(ks.map((k) => [k, 1])); Object.keys(o);", 300},
 };
 
+/* Numbers at the ends of a double's range and in the middle of it, and their text. What these
+ * cost is the exponent's: the exact decimal is scaled a pass over its words for every 29 bits
+ * (fdlibm/floatscan.c), the C library's digits likewise, and the shortest digits that read back
+ * are found by reading candidates (js_number.c). None of it was counted: thirty million units
+ * of fuel, 78 ms of instructions, were 44 s of String(1e308), 25 s of parseFloat("1e308") and
+ * 0.7 s of String(0.1 + i). */
+#define BIGS "const a = []; for (let k = 0; k < $N; k++) a.push(1e308 - k * 1e292);"
+#define SMALLS "const a = []; for (let k = 0; k < $N; k++) a.push(1.2345e-300 * (k + 1));"
+#define LEAST "const a = []; for (let k = 0; k < $N; k++) a.push(5e-324 * (k + 1));"
+#define FRACS "const a = []; for (let k = 0; k < $N; k++) a.push(0.1 + k);"
+#define SEVENTHS "const a = []; for (let k = 0; k < $N; k++) a.push((k + 1) / 7);"
+#define TEXTS(t) "const s = '" t "', j = '[' + (s + ',').repeat($N - 1) + s + ']';"
+static const Case rates[] = {
+    {BIGS, "String(a);", 300},
+    {BIGS, "a.join('');", 300},
+    {BIGS, "JSON.stringify(a);", 300},
+    {BIGS, "const o = {}; for (let k = 0; k < $N; k++) o[a[k]] = k;", 300},
+    {BIGS, "for (let k = 0; k < $N; k++) `${a[k]}`;", 300},
+    {BIGS, "for (let k = 0; k < $N; k++) a[k].toPrecision(100);", 300},
+    {BIGS, "for (let k = 0; k < $N; k++) a[k].toExponential(100);", 300},
+    {BIGS, "for (let k = 0; k < $N; k++) a[k].toString(2);", 300},
+    {BIGS, "for (let k = 0; k < $N; k++) (a[k] / 1e288).toFixed(100);", 300},
+    {SMALLS, "String(a);", 300},
+    {SMALLS, "JSON.stringify(a);", 300},
+    {LEAST, "String(a);", 300},
+    {LEAST, "for (let k = 0; k < $N; k++) a[k].toFixed(100);", 300},
+    {LEAST, "for (let k = 0; k < $N; k++) a[k].toPrecision(100);", 300},
+    {LEAST, "for (let k = 0; k < $N; k++) a[k].toString(2);", 300},
+    {FRACS, "String(a);", 3000},
+    {FRACS, "for (let k = 0; k < $N; k++) a[k].toFixed(2);", 3000},
+    {SEVENTHS, "String(a);", 3000},
+    {SEVENTHS, "JSON.stringify(a);", 3000},
+    {SEVENTHS, "for (let k = 0; k < $N; k++) a[k].toExponential(5);", 3000},
+    {TEXTS("1e308"), "JSON.parse(j);", 300},
+    {TEXTS("1e308"), "for (let k = 0; k < $N; k++) parseFloat(s);", 300},
+    {TEXTS("1e308"), "for (let k = 0; k < $N; k++) Number(s);", 300},
+    {TEXTS("1e308"), "for (let k = 0; k < $N; k++) +s;", 300},
+    {TEXTS("5e-324"), "JSON.parse(j);", 300},
+    {TEXTS("1.5e100"), "JSON.parse(j);", 3000},
+    {TEXTS("1.5e-100"), "for (let k = 0; k < $N; k++) parseFloat(s);", 3000},
+    {TEXTS("0.12345678901234567"), "JSON.parse(j);", 3000},
+    {TEXTS("1.2345678901234567e30"), "for (let k = 0; k < $N; k++) Number(s);", 3000},
+    {"const s = '1' + '0'.repeat(300);", "for (let k = 0; k < $N; k++) Number(s);", 300},
+    {"const s = '0.' + '0'.repeat(300) + '1';", "for (let k = 0; k < $N; k++) parseFloat(s);", 300},
+};
+/* What a unit buys in a loop of instructions, and the most it may buy in a conversion: four
+ * times that, where the uncounted ones bought nine times it (0.1 + i) to five hundred. */
+static const Case rate_loop = {"", "let x = 0; for (let k = 0; k < $N; k++) x += k;", 100000};
+#define RATE_ROOM 4.0
+
+static void check_rates(const char *only) {
+    Measure loop = measure(&rate_loop, rate_loop.n * 10, false);
+    if (!loop.ok || !loop.cost) {
+        checks_run++;
+        checks_failed++;
+        return;
+    }
+    double unit = (double)loop.time / (double)loop.cost;
+    if (table)
+        fprintf(stderr, "a unit of a loop's instructions: %.2f ns\n", unit);
+    for (size_t i = 0; i < sizeof rates / sizeof rates[0]; i++) {
+        const Case *c = &rates[i];
+        if (only && !strstr(c->op, only) && !strstr(c->setup, only))
+            continue;
+        check(c, false);
+        Measure m = measure(c, c->n * 10, false);
+        checks_run++;
+        /* a tenth of a millisecond is what the clock and the call's own setting up may be */
+        bool paid = m.ok && (double)m.time <= (double)m.cost * unit * RATE_ROOM + 100000.0;
+        checks_failed += !paid;
+        if (!paid)
+            fprintf(stderr, "CHEAP        %-58s a unit buys %.2f ns, %.1f times a loop's\n", c->op,
+                    m.cost ? (double)m.time / (double)m.cost : 0.0, m.cost ? (double)m.time / (double)m.cost / unit : 0.0);
+    }
+}
+
 static void check_collections(void) {
     const size_t limit = (size_t)16 << 20;
     Limited empty = limited(limit, false, 0);
@@ -696,6 +777,7 @@ int main(void) {
     for (size_t i = 0; i < sizeof squares / sizeof squares[0]; i++)
         if (!only || strstr(squares[i].op, only) || strstr(squares[i].setup, only))
             check(&squares[i], true);
+    check_rates(only);
     if (!only || strstr("heap limit", only))
         check_collections();
     if (checks_failed) {

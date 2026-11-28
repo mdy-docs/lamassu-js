@@ -18,6 +18,7 @@
 typedef struct {
 	const uint16_t *s;
 	size_t n, i;
+	uint32_t words; /* words of the number gone over by the passes that scale it: js_k_decimal */
 } Text;
 
 static int shgetc(Text *f) { int c = f->i < f->n ? f->s[f->i] : -1; f->i++; return c; }
@@ -158,6 +159,7 @@ static double decfloat(Text *f, int c, int bits, int emin)
 		int rpm9 = rp>=0 ? rp%9 : rp%9+9;
 		int p10 = p10s[8-rpm9];
 		uint32_t carry = 0;
+		f->words += (uint32_t)(z-a);
 		for (k=a; k!=z; k++) {
 			uint32_t tmp = x[k] % (uint32_t)p10;
 			x[k] = x[k]/(uint32_t)p10 + carry;
@@ -175,6 +177,7 @@ static double decfloat(Text *f, int c, int bits, int emin)
 	while (rp < 9*LD_B1B_DIG || (rp == 9*LD_B1B_DIG && x[a]<th[0])) {
 		uint32_t carry = 0;
 		e2 -= 29;
+		f->words += (uint32_t)((z-a) & MASK) + 1;
 		for (k=((z-1) & MASK); ; k=((k-1) & MASK)) {
 			uint64_t tmp = ((uint64_t)x[k] << 29) + carry;
 			if (tmp > 1000000000) {
@@ -214,6 +217,7 @@ static double decfloat(Text *f, int c, int bits, int emin)
 		/* FIXME: find a way to compute optimal sh */
 		if (rp > 9+9*LD_B1B_DIG) sh = 9;
 		e2 += sh;
+		f->words += (uint32_t)((z-a) & MASK) + 1;
 		for (k=a; k!=z; k=((k+1) & MASK)) {
 			uint32_t tmp = x[k] & ((1u<<sh)-1);
 			x[k] = (x[k]>>sh) + carry;
@@ -285,9 +289,15 @@ static double decfloat(Text *f, int c, int bits, int emin)
 	return k_scalbn(y, e2);
 }
 
+/* The scaling is a pass over the whole base-1e9 number for every 29 bits it is scaled up and
+ * every 9 (or 1) down, so its cost is the exponent's and not the text's: "1e308" is five units
+ * and 13 µs. It is counted here, where it is done, for whoever reads a number: the lexer,
+ * Number(), parseFloat, and Number::toString through js_make_double (js_number.c). */
 double js_k_decimal(const uint16_t *s, size_t n)
 {
-	Text f = { s, n, 0 };
+	Text f = { s, n, 0, 0 };
 	int bits = DBL_MANT_DIG, emin = DBL_MIN_EXP-bits;
-	return decfloat(&f, shgetc(&f), bits, emin);
+	double y = decfloat(&f, shgetc(&f), bits, emin);
+	js_work(JS_WORK_DECIMAL + (uint64_t)f.words * JS_WORK_LIMB);
+	return y;
 }

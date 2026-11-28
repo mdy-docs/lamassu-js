@@ -24,14 +24,15 @@
  * hash by content (this engine does not intern every string), and everything
  * else by its bit pattern (reference/fixed-pattern identity).
  *
- * A bit pattern is mixed before it is used (js_bits_hash): the index takes a
- * hash's low bits, and the patterns' own low bits say next to nothing. A cell's
- * address is a multiple of 16 that the pool hands out in runs, and a small
- * integer's double has its low 40 bits and more at zero, so unmixed keys shared
- * a few home slots and the linear probe walked their runs. No script can see
- * the hash: a collection's order is its insertions'. It can still choose keys
- * that share one (the mix runs backwards as easily as forwards, and a string's
- * hash is its own), so the slots a probe passes are charged (js_work_probes).
+ * A bit pattern is mixed before it is used (js_bits_hash), and the index takes
+ * its slot from the mix's top bits (js_valindex_home): the patterns' own bits
+ * say next to nothing wherever they are taken from. A cell's address is a
+ * multiple of 16 that the pool hands out in runs, and a small integer's double
+ * has its low 40 bits and more at zero, so unmixed keys shared a few home slots
+ * and the linear probe walked their runs. No script can see the hash: a
+ * collection's order is its insertions'. It can still choose keys that share
+ * one (the mix runs backwards as easily as forwards, and a string's hash is its
+ * own), so the slots a probe passes are charged (js_work_probes).
  */
 #ifndef JS_VALINDEX_H
 #define JS_VALINDEX_H
@@ -74,22 +75,25 @@ static inline JsValue js_gone(void) {
     return v;
 }
 
-/* 64 bits to 32, every bit of the result standing on every bit of B: MurmurHash3's 64-bit
- * finalizer, a shift-xor and a multiply twice over and a last shift-xor, as V8 puts a number key
- * through an integer hash. One multiply is not enough, whichever of its bits are taken: over
- * keys that step evenly (the integers, the commonest keys there are) a product is a lattice, and
- * where the lattice's step came near a fraction of the table the keys stood in a few runs: with
- * the halves folded and one multiply by 2^64 over the golden ratio, the integers 0 to 19,999 were
- * 36 slots from home on average, where a random function has them under one, as this does. */
+/* 64 bits to 32: the halves folded together and the top half of one multiply by 2^64 over the
+ * golden ratio (Fibonacci hashing). A product's top bits stand on every bit under them, so a
+ * table must take its slot from the top of this (js_valindex_home), never the bottom: the same
+ * product's bits 32 and up, which this once handed over for their low end, had the integers 0 to
+ * 19,999 36 slots from home on average, and its top bits have them 3, the worst of any keys
+ * tried (integers, halves, tenths, multiples of 65,536, dates, cells allocated in a row, from a
+ * thousand keys to three million), with a mean of 0.7 over them all. A random function has them
+ * 0.65 and no worse than 1.6, which is what MurmurHash3's finalizer gave here at two multiplies
+ * and three shifts. What the one multiply gives for that is homes that step evenly where the
+ * keys do, which a table too large for the cache feels: a million integers counted up, or a
+ * million objects made in a row, are set and read back a fifth quicker than under the finalizer
+ * (140 ns each against 180), and keys in no order the same. Ten to thirty thousand integers,
+ * the sizes the 3 above comes from, are 5% slower. */
 static inline uint32_t js_bits_hash(uint64_t b) {
-    b ^= b >> 33;
-    b *= UINT64_C(0xff51afd7ed558ccd);
-    b ^= b >> 33;
-    b *= UINT64_C(0xc4ceb9fe1a85ec53);
-    b ^= b >> 33;
-    return (uint32_t)b;
+    b ^= b >> 32;
+    return (uint32_t)((b * UINT64_C(0x9E3779B97F4A7C15)) >> 32);
 }
 
+/* The hash of a key that is not a string, to take the top bits of */
 static inline uint32_t js_value_hash(JsValue v) {
     if (js_is_number(v)) {
         double d = js_get_number(v);
@@ -101,11 +105,20 @@ static inline uint32_t js_value_hash(JsValue v) {
         memcpy(&bits, &d, sizeof bits);
         return js_bits_hash(bits);
     }
-    if (js_is_string(v))
-        return js_value_string(v)->hash;
     if (js_is_bigint(v)) /* its hash's low bits stand on its digits' low bits alone: 1n << 40n, 2n << 40n */
         return js_bits_hash(js_bigint_hash(js_value_bigint(v)));
     return js_bits_hash(v.bits);
+}
+
+/* KEY's home slot in an index of INDEX_CAP slots, a power of two and never under 8
+ * (js_valindex_add): each hash's good end. A string's is FNV-1a, which is good at the bottom:
+ * its last unit reaches no higher than the prime's top bit, the 24th, so short strings that
+ * differ at the end stand together at the top (5,000 of them 145 slots from home). The rest are
+ * js_bits_hash's products, good at the top. */
+static inline uint32_t js_valindex_home(JsValue key, uint32_t index_cap) {
+    if (js_is_string(key))
+        return js_value_string(key)->hash & (index_cap - 1);
+    return js_value_hash(key) >> (__builtin_clz(index_cap) + 1);
 }
 
 /* Position of key among keys[0..], or -1. Slots hold a position or -1 (empty);
@@ -115,7 +128,7 @@ static inline int64_t js_valindex_find(const int32_t *index, uint32_t index_cap,
     if (!index_cap)
         return -1;
     uint32_t mask = index_cap - 1;
-    uint32_t home = js_value_hash(key) & mask, i = home;
+    uint32_t home = js_valindex_home(key, index_cap), i = home;
     int32_t pos;
     while ((pos = index[i]) >= 0 && !js_same_value_zero(keys[(uint32_t)pos], key))
         i = (i + 1) & mask;
@@ -127,7 +140,7 @@ static inline int64_t js_valindex_find(const int32_t *index, uint32_t index_cap,
 static inline void js_valindex_put(int32_t *index, uint32_t index_cap,
                                    const JsValue *keys, uint32_t pos) {
     uint32_t mask = index_cap - 1;
-    uint32_t home = js_value_hash(keys[pos]) & mask, i = home;
+    uint32_t home = js_valindex_home(keys[pos], index_cap), i = home;
     while (index[i] >= 0)
         i = (i + 1) & mask;
     js_work_probes(home, i, mask);
@@ -138,7 +151,7 @@ static inline void js_valindex_put(int32_t *index, uint32_t index_cap,
 static inline uint32_t js_valindex_slot(const int32_t *index, uint32_t index_cap,
                                         const JsValue *keys, uint32_t pos) {
     uint32_t mask = index_cap - 1;
-    uint32_t home = js_value_hash(keys[pos]) & mask, i = home;
+    uint32_t home = js_valindex_home(keys[pos], index_cap), i = home;
     while (index[i] != (int32_t)pos)
         i = (i + 1) & mask;
     js_work_probes(home, i, mask);
@@ -162,7 +175,7 @@ static inline void js_valindex_remove(int32_t *index, uint32_t index_cap, const 
                 js_work_probes(i, j, mask);
                 return;
             }
-            uint32_t k = js_value_hash(keys[(uint32_t)index[j]]) & mask;
+            uint32_t k = js_valindex_home(keys[(uint32_t)index[j]], index_cap);
             /* an entry whose home K lies in (i, j] cyclically is reachable where it is */
             if (i <= j ? (i < k && k <= j) : (i < k || k <= j))
                 continue;

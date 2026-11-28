@@ -184,6 +184,11 @@ instruction is charged too, at about what the same time would buy in instruction
   (every step of the engine, and no match may take more steps than the budget has
   left), BigInt multiplication, division, `**`, parsing and printing (quadratic in the
   length, including a literal's digits at compile time) and `normalize`.
+- **Work that is in a value and not in a length:** a number read from text or printed.
+  `parseFloat("1e308")` is five characters and exact arithmetic over three hundred
+  digits, and `String(1e308)` is that five times over to find the shortest digits that
+  read back; both are charged for the arithmetic, wherever the conversion happens
+  (`Number`, `JSON`, `join`, a template, a number used as a property name, `toFixed`).
 - **What the engine does on the script's behalf:** each garbage collection, charged when
   it is done for what it found live; and the slots a hash table's lookup passes when keys
   collide, which is next to nothing for ordinary keys and the whole cost for keys built

@@ -325,6 +325,9 @@ static int sci_digits(double d, int ndigits, char *digs, int *e10_out) {
     int n = snprintf(tmp, sizeof tmp, "%.*e", ndigits - 1, d);
     if (n <= 0 || (size_t)n >= sizeof tmp)
         return 0;
+    union { double dd; uint64_t u; } bits = {d};
+    int e2 = (int)(bits.u >> 52 & 0x7ff) - 1023;
+    js_work(JS_WORK_PRINTF + (uint64_t)(e2 < 0 ? -e2 : e2) * JS_WORK_PRINTF_EXP);
     int seen = 0;
     const char *p = tmp;
     while (*p && *p != 'e' && *p != 'E') {
@@ -528,6 +531,7 @@ static int shortest_digits(double d, uint64_t *D_out, int *e_out) {
      * instead of up to seventeen, which matters now that parsing is musl's exact scan rather than
      * the C library's strtod. At each p the candidates are the nearest, and at a binade edge the
      * one above it (see binade_edge). */
+    js_work(JS_WORK_SHORTEST);
     int lo = 1, hi = 17;
     while (lo < hi) {
         int mid = (lo + hi) / 2;
@@ -574,6 +578,7 @@ int js_number_exact(double d, char *digits, int *e10) {
     }
     char tmp[1200];
     int n = 0, point; /* point: digits before the decimal point */
+    uint32_t shifts = 0, divs = 0, muls = 0; /* limbs gone over: the work, counted below */
     if (e >= 0) {
         uint32_t limb[40] = {0};
         int nl = 2;
@@ -581,6 +586,7 @@ int js_number_exact(double d, char *digits, int *e10) {
         limb[1] = (uint32_t)(m >> 32);
         for (int s = 0; s < e; s++) { /* shift left one bit at a time: e <= 971 */
             uint32_t carry = 0;
+            shifts += (uint32_t)nl;
             for (int i = 0; i < nl; i++) {
                 uint32_t nc = limb[i] >> 31;
                 limb[i] = (limb[i] << 1) | carry;
@@ -593,6 +599,7 @@ int js_number_exact(double d, char *digits, int *e10) {
         int nr = 0;
         while (nl > 0) {
             uint64_t rem = 0;
+            divs += (uint32_t)nl;
             for (int i = nl - 1; i >= 0; i--) {
                 uint64_t cur = (rem << 32) | limb[i];
                 limb[i] = (uint32_t)(cur / 1000000000u);
@@ -637,6 +644,7 @@ int js_number_exact(double d, char *digits, int *e10) {
         for (int step = 0; step < k; step++) {
             uint64_t carry = 0;
             bool any = false;
+            muls += (uint32_t)(nl + top);
             for (int i = 0; i < nl; i++) {
                 uint64_t cur = (uint64_t)f[i] * 10 + carry;
                 f[i] = (uint32_t)cur;
@@ -662,6 +670,10 @@ int js_number_exact(double d, char *digits, int *e10) {
     for (int i = start; i < end; i++)
         digits[i - start] = tmp[i];
     *e10 = point - start - 1;
+    /* A limb shifted is 0.2 ns, one divided 1.5, one multiplied 0.4, and a digit taken out of a
+     * 9-digit remainder 9 ns, out of the fraction's top 2.5: 2^1023 is 7 µs and 2^-1074 31. */
+    js_work(e >= 0 ? (uint64_t)shifts * JS_WORK_LIMB / 12 + (uint64_t)divs * JS_WORK_LIMB / 2 + (uint64_t)n * (3 * JS_WORK_LIMB + 4)
+                   : (uint64_t)muls * JS_WORK_LIMB / 6 + (uint64_t)n * JS_WORK_LIMB);
     return end - start;
 }
 

@@ -150,7 +150,12 @@ allocation, a new string's hashing, the loops that compare, scan or move without
 allocating, each native entered (`JS_WORK_NATIVE`: the call's record and the reading of its
 arguments, about 10 ns that the instruction calling it does not pay), each function of the script's that a native or the host calls (`JS_WORK_ENTER`,
 22 units: the fiber set up and the loop entered for it, so a callback run per element costs
-what it takes), a key hashed for a `WeakMap` or `WeakSet`, each slot a hash table's lookup or
+what it takes), a key hashed for a `WeakMap` or `WeakSet`, a number read from text or
+written as it exactly, where the work is the size of the number and not the length of anything
+(`JS_WORK_DECIMAL` and `JS_WORK_LIMB` for each word of the decimal each pass of its scaling
+goes over, `JS_WORK_PRINTF` for the C library's digits, `JS_WORK_SHORTEST` for the search
+among them: `1e308` is five units of text and 13 µs to read, and a double that size some five
+such readings to print), each slot a hash table's lookup or
 insertion passes beyond its key's own (`JS_WORK_PROBE`: next to nothing for keys that spread, the
 whole of the walk for keys chosen to share a hash), and each collection, which charges
 when it is done what it found live (`JS_WORK_MARK` a cell, `JS_WORK_TRACE` one with parts,
@@ -182,7 +187,9 @@ the slots its lookups pass, on where its keys and the names it uses stand in the
 `rng_seed` moves for strings. It is the same from run to run of one script in a VM set up the
 same way.
 `test/test_work.c` holds every builtin to both halves of this: its fuel grows with its time
-at ten times the size, and a budget too small for the call stops it. Arm a timer and call `js_vm_interrupt`, which
+at ten times the size, and a budget too small for the call stops it; and the conversions
+between numbers and text to a third, that a unit of their fuel buys no more than four times
+what a unit of a loop's instructions does. Arm a timer and call `js_vm_interrupt`, which
 is safe from another thread or a signal handler and stops the run at the next
 dispatch. Keep an outer kill as well if the deadline is hard rather than
 best-effort: the interrupt is read between instructions, so a builtin already
@@ -263,11 +270,26 @@ still be compensating for them:
   links were 20 seconds in one collection, uncharged and uninterruptible, and
   are 80 ms.
 - A Map's or Set's hash of a number or an object is mixed before it picks a
-  slot (MurmurHash3's 64-bit finalizer), so keys that fell into one chain as
-  they came (multiples of the table size, objects allocated in a row, and
-  under a mix of one multiply the integers themselves at some table sizes) no
-  longer do: n keys of any of those kinds stand under one slot from home on
-  average, as under a random function.
+  slot (its halves folded and one multiply, the slot taken from the product's
+  top bits), so keys that fell into one chain as they came (multiples of the
+  table size, objects allocated in a row, and where the same product's low end
+  was taken the integers themselves at some table sizes) no longer do: n keys
+  of any of those kinds stand under one slot from home on average, and three at
+  the worst size found (20,000 integers), where they stood 36.
+- Reading and printing a number is charged for the arithmetic it does. A
+  number is read exactly (musl's decimal scan) wherever its digits or its
+  exponent are more than one rounding can carry, and printed as the shortest
+  digits that read back, found by reading candidates; both scale a
+  multi-word decimal a pass for every few bits of the exponent, so the cost is
+  in the number's size, and none of it was counted. `String(1e308)` was 70 µs
+  on the fuel of a call, `parseFloat("1e308")` 13, `String(0.1 + i)` 0.7: on
+  thirty million units, 78 ms of instructions, a loop of the first ran 44
+  seconds. Each is counted where it is done (`js_k_decimal`, `sci_digits`,
+  `js_number_exact`), so every caller pays: literals, `Number`, `parseFloat`,
+  `JSON.parse`, `String`, `join`, `JSON.stringify`, a number used as a property
+  name, `toFixed`, `toPrecision`, `toExponential`. The same loops stop in 60 to
+  120 ms, and an ordinary fraction costs some 290 units to print where it cost
+  40 (`test_work`'s `rates`).
 - The slots a hash table's probe passes are charged (`js_work_probes`), in a
   Map or Set, an object's properties and the table of interned strings. Keys
   *chosen* to share a hash still do: the number mix runs backwards as easily
