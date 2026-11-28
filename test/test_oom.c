@@ -264,7 +264,7 @@ static void test_reserve(void) {
     CHECK(js_object_set_ascii(ctx, o, "message", js_number(7)));
     CHECK(js_object_set_ascii(ctx, o, "extra", a));
     for (int i = 0; i < 40; i++) {
-        char name[8];
+        char name[16];
         snprintf(name, sizeof name, "p%d", i);
         CHECK(js_object_set_ascii(ctx, o, name, js_number(i)));
     }
