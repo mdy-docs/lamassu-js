@@ -60,8 +60,13 @@ static bool module_compile_source(JsContext *ctx, JsModule *m, const uint16_t *s
     }
     js_arena_free(&arena);
     js_gc_unprotect(vm, &mv);
-    if (!body)
+    if (!body) {
+        /* the lexer, the parser and the compiler report the heap's refusal as a message like
+         * any other: it is not the source's fault, and is not told as a SyntaxError */
+        if (err->msg && strcmp(err->msg, "out of memory") == 0)
+            err->oom = true;
         return false;
+    }
     m->body = body;
     return true;
 }

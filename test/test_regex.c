@@ -119,18 +119,16 @@ static void err(const char *src, const char *prefix) {
     free(out);
 }
 
-/* expects SRC to stop for want of memory. What is thrown then is an Error, or the VM's one string
- * for it where there is no room for the Error either (lamassu.h, JsErrorCause): which of the two
- * is where the limit fell, to within a chunk of small blocks, and that is the pointer's size and
- * the C library's malloc as much as the script. (The check that uses this stood on the Error, and
- * met the string on wasm32 under wasi.) */
+/* expects SRC to stop for want of memory: with `Error: out of memory`, wherever the limit fell
+ * (the context keeps one for a full heap, test_oom.c). It was the VM's one string where there was
+ * no room for the Error, which wasm32 under wasi met here. */
 static void err_oom(const char *src) {
     bool ok;
     char *out = run(src, false, &ok);
     checks_run++;
-    if (ok || (strcmp(out, "Error: out of memory") != 0 && strcmp(out, "out of memory") != 0)) {
+    if (ok || strcmp(out, "Error: out of memory") != 0) {
         checks_failed++;
-        fprintf(stderr, "FAIL %s\n  expected: out of memory (the Error or the string)\n"
+        fprintf(stderr, "FAIL %s\n  expected: Error: out of memory\n"
                         "  actual:   %s%s\n", src, out, ok ? " (no error)" : "");
     }
     free(out);

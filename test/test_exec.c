@@ -1440,6 +1440,7 @@ static void test_error_cause(void) {
     free(t);
     CHECK(cause_of("const a = []; for (;;) a.push({ k: 'v' + a.length, xs: [1, 2, 3] });",
                    0, 256 * 1024, false, &t) == JS_CAUSE_OOM);
+    CHECK(strcmp(t, "Error: out of memory") == 0); /* an Error, never a bare string */
     free(t);
     /* guest-raised, even with the same words */
     CHECK(cause_of("throw new RangeError('execution budget exhausted');", 0, 0, false, &t) == JS_CAUSE_GUEST);

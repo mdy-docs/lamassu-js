@@ -283,9 +283,10 @@ JsErrorCause js_error_cause(JsContext *ctx, JsValue error);
 The three stops the engine imposes carry a structured cause, so a host can
 route them (retry, 503, discard the VM) without parsing message text. It
 works on whatever a failed `js_call`, a rejected promise, or a `catch`
-handler holds — including the bare `"out of memory"` string the engine
-falls back to when it cannot allocate an `Error`. A guest-built error that
-merely says the same words is `JS_CAUSE_GUEST`.
+handler holds. Out of memory is always an `Error` (`Error: out of memory`),
+even when the heap has no room left for one: each context keeps one made
+ahead for that moment. A guest-built error that merely says the same words
+is `JS_CAUSE_GUEST`.
 
 ```c
 bool js_call(JsContext *ctx, JsValue fn, JsValue this_val, const JsValue *args,

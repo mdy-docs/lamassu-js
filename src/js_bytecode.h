@@ -298,9 +298,11 @@ JsString *js_primitive_to_string(JsContext *ctx, JsValue v);
 double    js_primitive_to_number(JsValue v);
 bool      js_strict_equals(JsValue a, JsValue b);
 JsString *js_ascii_cell(JsVm *vm, const char *s); /* <=128 chars */
-/* The pre-built out-of-memory error; use when building a message may itself
- * fail. Returns undefined only if the VM could not be fully initialized. */
-JsValue js_oom_value(JsVm *vm);
+/* The error kept for a full heap (js_error.c): `Error: out of memory`, where there is no room to
+ * make one. Allocates nothing and never fails (undefined only for a context still being made);
+ * its stack is the frames running now, at most ten. The value is a cell like any other error:
+ * root it across a collection. */
+JsValue js_oom_error(JsContext *ctx);
 JsString *js_concat_cells(JsVm *vm, const JsString *a, const JsString *b);
 /* Copies src's own properties into dst. False on OOM, or with *uninit set when src is a module
  * namespace with an export still in the TDZ (V8: "ReferenceError: x is not defined"). */

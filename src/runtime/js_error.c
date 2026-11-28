@@ -25,14 +25,24 @@ static JsString *key(JsContext *ctx, const char *k) {
     return s ? js_intern_cell(ctx->vm, s) : NULL;
 }
 
-/* Own-or-inherited property by ASCII key, from START (an object, a function or a promise) up
- * its chain — the ordinary walk; an accessor property's marker comes back as it is. */
-static bool chain_find_from(JsContext *ctx, JsValue start, const char *k, JsValue *out, bool *found) {
+/* An ASCII name's interned string, if there is one: looked up and never made, so nothing is
+ * allocated. Every property's key is interned, so a name with none is no property's. */
+static JsString *key_find(JsContext *ctx, const char *k) {
+    uint16_t u[32];
+    size_t n = 0;
+    while (k[n] && n < sizeof u / sizeof u[0]) {
+        u[n] = (uint16_t)(unsigned char)k[n];
+        n++;
+    }
+    return js_atoms_find(ctx->vm, u, n, js_units_hash(u, n, ctx->vm->hash_seed));
+}
+
+/* Own-or-inherited property by interned key IK, from START (an object, a function or a promise)
+ * up its chain — the ordinary walk; an accessor property's marker comes back as it is. Makes no
+ * cell and asks for no block. */
+static bool chain_find_key(JsContext *ctx, JsValue start, JsString *ik, JsValue *out, bool *found) {
     *out = js_undefined();
     *found = false;
-    JsString *ik = key(ctx, k);
-    if (!ik)
-        return false;
     JsValue p = start, kv = js_value_from_cell(&ik->gc);
     js_gc_protect(ctx->vm, &kv); /* an atom is held weakly, and a function's own property may be
                                   * made as it is read */
@@ -64,6 +74,14 @@ static bool chain_find_from(JsContext *ctx, JsValue start, const char *k, JsValu
     }
     js_gc_unprotect(ctx->vm, &kv);
     return ok;
+}
+
+/* The same by ASCII key, which is made when no string is interned for it */
+static bool chain_find_from(JsContext *ctx, JsValue start, const char *k, JsValue *out, bool *found) {
+    *out = js_undefined();
+    *found = false;
+    JsString *ik = key(ctx, k);
+    return ik && chain_find_key(ctx, start, ik, out, found);
 }
 
 /* Whether V is an object as the language counts one: an object, a function or a promise */
@@ -180,12 +198,10 @@ JsValue js_error_from_cell(JsContext *ctx, JsString *full) {
     JsValue ev = msg ? js_error_new(ctx, kind, msg) : js_undefined();
     js_gc_unprotect(vm, &fallback);
     if (!js_is_object(ev)) {
-        /* The only way to get here is an allocation failing, so the honest
-         * value is the prebuilt OOM string — which js_error_cause recognizes
-         * by identity, so no guest-built string can impersonate it. If even
-         * that is missing (a VM that never finished construction), keep the
-         * text rather than lose it. */
-        JsValue oom = js_oom_value(vm);
+        /* The only way to get here is an allocation failing, so the honest value is the error
+         * kept for that (js_oom_error). If even that is missing (a context that never finished
+         * construction), keep the text rather than lose it. */
+        JsValue oom = js_oom_error(ctx);
         return js_is_undefined(oom) ? fallback : oom;
     }
     js_value_object(ev)->error_cause = (uint8_t)cause;
@@ -197,12 +213,8 @@ JsErrorCause js_error_cause(JsContext *ctx, JsValue error) {
         JsObject *o = js_value_object(error);
         return o->obj_kind == JS_OBJ_ERROR ? (JsErrorCause)o->error_cause : JS_CAUSE_GUEST;
     }
-    /* The bare-string fallback is exactly one cell, the VM's prebuilt OOM
-     * value — identity, not text, so `throw 'out of memory'` from a guest is
-     * still JS_CAUSE_GUEST. */
-    if (js_is_string(error) && js_value_string(error) == ctx->vm->oom_error)
-        return JS_CAUSE_OOM;
-    return JS_CAUSE_GUEST;
+    (void)ctx;
+    return JS_CAUSE_GUEST; /* whatever a guest threw that is no error: `throw 'out of memory'` too */
 }
 
 /* ---- formatted engine errors ---- */
@@ -463,12 +475,12 @@ JsValue js_error_fmt(JsContext *ctx, const char *fmt, ...) {
     JsValue r;
     if (out.too_long) { /* a message past the string length limit: V8's RangeError in its place */
         JsString *s = js_ascii_cell(vm, JS_STRING_LENGTH_ERROR);
-        r = s ? js_error_from_cell(ctx, s) : js_oom_value(vm);
+        r = s ? js_error_from_cell(ctx, s) : js_oom_error(ctx);
     } else if (out.oom) { /* what converting a value threw (a BigInt's budget), else out of memory */
-        r = js_is_undefined(ctx->pending_error) ? js_oom_value(vm) : js_take_error(ctx);
+        r = js_is_undefined(ctx->pending_error) ? js_oom_error(ctx) : js_take_error(ctx);
     } else {
         JsString *s = js_string_cell_new(vm, out.u, (uint32_t)out.n);
-        r = s ? js_error_from_cell(ctx, s) : js_oom_value(vm);
+        r = s ? js_error_from_cell(ctx, s) : js_oom_error(ctx);
     }
     free(out.u);
     return r;
@@ -505,7 +517,7 @@ JsValue js_error_new_ascii(JsContext *ctx, JsErrorKind kind, const char *message
 
 JsValue js_error_from_ascii(JsContext *ctx, const char *msg) {
     JsString *s = js_ascii_cell(ctx->vm, msg);
-    return s ? js_error_from_cell(ctx, s) : js_oom_value(ctx->vm);
+    return s ? js_error_from_cell(ctx, s) : js_oom_error(ctx);
 }
 
 /* Error.prototype.toString's "name: message" (20.5.3.4): each read from OV (an object, a
@@ -572,17 +584,20 @@ done:
 
 /* ---- e.stack ---- */
 
-/* Error.stackTraceLimit as V8 reads it: false when it is not a number (no stack at all) */
+/* Error.stackTraceLimit as V8 reads it: false when it is not a number (no stack at all). The
+ * name is looked up, not made (key_find), so this allocates nothing: every error reads it, the
+ * one kept for a full heap among them (js_oom_error). */
 static bool stack_trace_limit(JsContext *ctx, uint32_t *limit) {
     *limit = 10;
     if (!ctx->error_ctor)
         return true;
     JsObject *own = js_cell_props(ctx, js_value_from_cell(&ctx->error_ctor->gc), false);
-    JsValue v;
+    JsString *ik = own ? key_find(ctx, "stackTraceLimit") : NULL;
+    JsValue v = js_undefined();
     bool found = false;
-    if (own && !chain_data(ctx, own, "stackTraceLimit", &v, &found))
+    if (ik && !chain_find_key(ctx, js_value_from_cell(&own->gc), ik, &v, &found))
         return false;
-    if (!found || !js_is_number(v))
+    if (!found || js_is_accessor(v) || !js_is_number(v)) /* an accessor is passed over: chain_data */
         return false;
     double d = js_get_number(v);
     *limit = !(d > 0) ? 0 : d >= 100000 ? 100000 : (uint32_t)d;
@@ -590,8 +605,10 @@ static bool stack_trace_limit(JsContext *ctx, uint32_t *limit) {
 }
 
 static void drop_frames(JsContext *ctx, JsErrorObject *e) {
-    js_realloc_raw(ctx->vm, e->frames, (size_t)e->frame_count * sizeof *e->frames, 0);
-    e->frames = NULL;
+    if (!e->frame_keep) { /* else the room stays, for the next frames it is given */
+        js_realloc_raw(ctx->vm, e->frames, (size_t)e->frame_count * sizeof *e->frames, 0);
+        e->frames = NULL;
+    }
     e->frame_count = 0;
 }
 
@@ -610,6 +627,10 @@ bool js_error_capture(JsContext *ctx, JsObject *o, JsValue skip) {
     e->stack_state = JS_STACK_FRAMES;
     if (!limit)
         return true;
+    if (e->frame_keep) { /* into the room it came with: nothing is asked for, and nothing fails */
+        e->frame_count = js_capture_frames(ctx, e->frames, limit < e->frame_keep ? limit : e->frame_keep, skip);
+        return true;
+    }
     uint32_t cap = limit < 256 ? limit : 256;
     for (;;) {
         /* a GC safe point, before any frame is read into it: E is the caller's, rooted */
@@ -1417,12 +1438,9 @@ bool js_error_stack_accessor(JsContext *ctx, bool set, JsValue recv, JsValue arg
     return true;
 }
 
-/* A JsErrorObject cell with no stack yet and no properties, its prototype PROTO (NULL: none).
- * Undefined on OOM. */
-static JsValue error_cell_new(JsContext *ctx, JsObject *proto) {
-    JsGcCell *c = js_gc_new_cell(ctx->vm, JS_KIND_OBJECT, sizeof(JsErrorObject));
-    if (!c)
-        return js_undefined();
+/* C, just made with a JsErrorObject's size, as an error with no stack yet and no properties, its
+ * prototype PROTO (NULL: none) */
+static void error_cell_init(JsGcCell *c, JsObject *proto) {
     JsErrorObject *eo = (JsErrorObject *)c;
     JsObject *e = &eo->obj;
     e->obj_kind = JS_OBJ_ERROR;
@@ -1437,8 +1455,17 @@ static JsValue error_cell_new(JsContext *ctx, JsObject *proto) {
     eo->frame_count = 0;
     eo->stack_state = JS_STACK_PENDING;
     eo->has_origin = false;
+    eo->frame_keep = 0;
     eo->origin_pos = 0;
     eo->origin_spec = NULL;
+}
+
+/* A new one. Undefined on OOM. */
+static JsValue error_cell_new(JsContext *ctx, JsObject *proto) {
+    JsGcCell *c = js_gc_new_cell(ctx->vm, JS_KIND_OBJECT, sizeof(JsErrorObject));
+    if (!c)
+        return js_undefined();
+    error_cell_init(c, proto);
     return js_value_from_cell(c);
 }
 
@@ -1465,6 +1492,188 @@ static JsValue error_object_new(JsContext *ctx, JsErrorKind kind, JsString *mess
     js_gc_unprotect(vm, &skip);
     js_gc_unprotect(vm, &mv);
     return ok ? ev : js_undefined();
+}
+
+/* ---- the error kept for a full heap ----
+ *
+ * Out of memory is reported with an Error like every other failure, and the one moment it has
+ * to be made is the one moment nothing can be: the cell, its two properties, the frames of its
+ * stack and the name looked up to bound them are each a request the heap has just refused. So
+ * each context keeps one made ahead, whole (oom_spare), and js_oom_error hands that out where
+ * the error cannot be built: it allocates nothing, and so cannot fail.
+ *
+ * What it gave it remembers (oom_given) without holding it: the collector does not mark it. When
+ * a collection finds that nothing else holds it either, the collector makes it the spare again
+ * where it stands (js_oom_gc_given), with its properties, its prototype and its integrity as
+ * they were made, which again asks for nothing; whatever a script hung on it goes with the rest
+ * of the garbage. While a script does hold it, a new spare is made after a collection that had
+ * room to spare (js_oom_gc_refill): never at the moment of a failure, nor after a collection made
+ * because a request was refused, where it would take the room that request was waiting for. When
+ * the heap is full again before then, the context gives the same object once more, with its
+ * stack taken anew: two failures then show a script one Error, which is the price of there always
+ * being one. A context therefore has a spare or a given error at every moment after it is made,
+ * and never both a spare and a second one it is waiting to free.
+ *
+ * js_oom_error's value is an ordinary cell, to be rooted like any error by whoever keeps it
+ * across a collection. One that is not is still no dangling pointer: the collector takes it for
+ * the spare, and what is thrown is then that.
+ */
+
+#define OOM_FRAMES 10u /* Error.stackTraceLimit's default: as many as a new error takes */
+
+/* The two own properties error_object_new gives every error, in M: `stack`, then `message`,
+ * neither enumerable. No collection; false when M had to grow and could not. */
+static bool oom_props(JsContext *ctx, JsMap *m) {
+    JsVm *vm = ctx->vm;
+    JsString *ks = ctx->oom_strs[JS_OOM_STR_STACK], *km = ctx->oom_strs[JS_OOM_STR_MESSAGE];
+    if (!js_map_set(vm, m, ks, js_accessor(JS_ACC_STACK_GET, JS_ACC_STACK_SET)) ||
+        !js_map_set(vm, m, km, js_value_from_cell(&ctx->oom_strs[JS_OOM_STR_TEXT]->gc)))
+        return false;
+    js_map_add_attrs(m, ks, JS_ATTR_HIDDEN);
+    js_map_add_attrs(m, km, JS_ATTR_HIDDEN);
+    return true;
+}
+
+/* EO as it is before any script has seen it, but for its properties (oom_props) */
+static void oom_fresh(JsContext *ctx, JsErrorObject *eo) {
+    JsObject *e = &eo->obj, *proto = ctx->error_protos[JS_ERROR_PLAIN];
+    e->obj_flags = JS_OBJ_ATTRS; /* its `stack` is an accessor (js_object_set_accessor) */
+    e->error_cause = JS_CAUSE_OOM;
+    e->proto = proto ? js_value_from_cell(&proto->gc) : js_undefined();
+    eo->stack = js_undefined();
+    eo->frame_count = 0;
+    eo->stack_state = JS_STACK_PENDING;
+    eo->has_origin = false;
+    eo->origin_pos = 0;
+    eo->origin_spec = NULL;
+}
+
+/* A spare, made without a collection: this runs where out of memory is being reported, and
+ * inside the collector. NULL when there is no room, with the request for a collection
+ * (gc_wanted) left as it was: nothing that waits for one asked for this. Its blocks are counted
+ * against the heap limit and charged like any others. */
+static JsObject *oom_build(JsContext *ctx) {
+    JsVm *vm = ctx->vm;
+    bool wanted = vm->gc_wanted;
+    JsObject *made = NULL;
+    JsErrorFrame *frames = js_realloc_raw(vm, NULL, 0, OOM_FRAMES * sizeof *frames);
+    JsGcCell *c = frames ? js_gc_new_cell_quiet(vm, JS_KIND_OBJECT, sizeof(JsErrorObject)) : NULL;
+    if (c) {
+        JsErrorObject *eo = (JsErrorObject *)c;
+        error_cell_init(c, NULL);
+        eo->frames = frames; /* its own from here on: freed with it, by frame_keep */
+        eo->frame_keep = OOM_FRAMES;
+        oom_fresh(ctx, eo);
+        if (oom_props(ctx, &eo->obj.props))
+            made = &eo->obj;
+        /* else a whole error that nothing holds: the next collection frees it */
+    } else if (frames) {
+        js_realloc_raw(vm, frames, OOM_FRAMES * sizeof *frames, 0);
+    }
+    vm->gc_wanted = wanted;
+    return made;
+}
+
+/* The end of js_context_new: what the spare is made of, and the first one. False on OOM. */
+bool js_oom_reserve(JsContext *ctx) {
+    static const char *const text[JS_OOM_STR__COUNT] = {"stack", "message", JS_MSG_OOM};
+    JsVm *vm = ctx->vm;
+    for (int i = 0; i < JS_OOM_STR__COUNT; i++) {
+        /* each is rooted by the context before the next is made */
+        JsString *s = i == JS_OOM_STR_TEXT ? js_ascii_cell(vm, text[i]) : key(ctx, text[i]);
+        if (!s)
+            return false;
+        ctx->oom_strs[i] = s;
+    }
+    ctx->oom_spare = oom_build(ctx);
+    if (!ctx->oom_spare && !js_work_spent()) {
+        js_gc_collect(vm); /* a safe point: the context is whole; its sweep is followed by a refill */
+        if (!ctx->oom_spare)
+            ctx->oom_spare = oom_build(ctx);
+    }
+    return ctx->oom_spare != NULL;
+}
+
+JsValue js_oom_error(JsContext *ctx) {
+    JsObject *o = ctx->oom_spare;
+    if (o) {
+        ctx->oom_given = o;
+        ctx->oom_spare = NULL; /* the next is made when there is room to spare: js_oom_gc_refill */
+    } else {
+        o = ctx->oom_given; /* held still, or not yet collected: the same one again */
+    }
+    if (!o)
+        return js_undefined(); /* a context that is still being made, and now will not be */
+    JsErrorObject *eo = (JsErrorObject *)o;
+    eo->stack = js_undefined();
+    eo->frame_count = 0;
+    eo->stack_state = JS_STACK_PENDING; /* the interpreter's raise takes the frames (record_raise) */
+    eo->has_origin = false;
+    eo->origin_pos = 0;
+    eo->origin_spec = NULL;
+    if (js_in_native(ctx))
+        js_error_capture(ctx, o, js_undefined()); /* into the room it has (frame_keep) */
+    return js_value_from_cell(&o->gc);
+}
+
+bool js_error_kept(JsValue v) {
+    return js_is_object(v) && js_value_object(v)->obj_kind == JS_OBJ_ERROR &&
+           ((const JsErrorObject *)js_value_object(v))->frame_keep != 0;
+}
+
+/* The collector, with everything reachable marked and the weak tables settled, before it
+ * sweeps: an error given that nothing holds is made the spare, in place, when the context has
+ * none (else it is garbage like any other, and the sweep frees it). Its map is emptied with its
+ * room kept, so that its two properties go back without a request, and what a script put on it
+ * is dropped before the sweep frees it. */
+void js_oom_gc_given(JsVm *vm) {
+    for (JsContext *ctx = vm->contexts; ctx; ctx = ctx->next) {
+        JsObject *o = ctx->oom_given;
+        if (!o || o->gc.mark)
+            continue;
+        ctx->oom_given = NULL;
+        if (ctx->oom_spare)
+            continue;
+        js_realloc_raw(vm, o->elems, (size_t)o->elem_cap * sizeof(JsValue), 0);
+        o->elems = NULL;
+        o->elem_count = o->elem_cap = 0;
+        js_map_clear(&o->props);
+        oom_fresh(ctx, (JsErrorObject *)o);
+        if (!oom_props(ctx, &o->props))
+            continue; /* never: it was made with the room. Swept, as the whole object it is. */
+        o->gc.mark = 1; /* the sweep keeps it: all it refers to now is rooted by the context */
+        ctx->oom_spare = o;
+    }
+}
+
+/* The collector, after its sweep, when no request the heap limit refused asked for the collection
+ * (ROOM_WANTED): a context whose error is still held is made a new spare, and a spare whose map a
+ * script once grew gets one of the size it was made with (the grown one was kept for the moment
+ * above, where nothing could be asked for). After a refusal the room is the refused request's,
+ * and the error still held is what a failure gives meanwhile. */
+void js_oom_gc_refill(JsVm *vm, bool room_wanted) {
+    if (room_wanted)
+        return;
+    for (JsContext *ctx = vm->contexts; ctx; ctx = ctx->next) {
+        if (!ctx->oom_strs[JS_OOM_STR_TEXT])
+            continue; /* still being made (js_context_new) */
+        if (!ctx->oom_spare) {
+            ctx->oom_spare = oom_build(ctx);
+            continue;
+        }
+        JsMap *m = &ctx->oom_spare->props, small;
+        if (!js_map_grown(m))
+            continue;
+        bool wanted = vm->gc_wanted;
+        js_map_init(&small);
+        if (oom_props(ctx, &small)) {
+            js_map_free(vm, m);
+            *m = small;
+        } else {
+            js_map_free(vm, &small);
+        }
+        vm->gc_wanted = wanted;
+    }
 }
 
 /* An AggregateError's own `errors`: LIST, made non-enumerable as V8 makes it */

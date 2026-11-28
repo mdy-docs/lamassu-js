@@ -45,6 +45,19 @@ void js_map_free(JsVm *vm, JsMap *m) {
     js_map_init(m);
 }
 
+void js_map_clear(JsMap *m) {
+    if (m->entries)
+        memset(m->entries, 0, entries_bytes(m->capacity)); /* every attribute byte too */
+    if (m->index)
+        memset(m->index, 0xff, (size_t)m->index_cap * sizeof *m->index); /* JS_MAP_EMPTY */
+    m->count = m->used = 0;
+    m->unsorted = m->by_name = m->gained = false;
+}
+
+bool js_map_grown(const JsMap *m) {
+    return m->index_cap || m->capacity > JS_MAP_SMALL / 2;
+}
+
 static JsMapEntry *js_map_find(const JsMap *m, const JsString *key) {
     if (!m->index_cap) { /* small, or empty: `used` is 0 to JS_MAP_SMALL */
         for (uint32_t k = 0; k < m->used; k++)

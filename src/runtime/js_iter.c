@@ -172,7 +172,7 @@ static bool default_iter_call(JsContext *ctx, DefaultIter k, JsValue v, JsValue 
 static bool get_named(JsContext *ctx, JsValue o, const char *name, JsValue *out) {
     JsString *k = js_ascii_cell(ctx->vm, name);
     if (!k)
-        return (*out = js_oom_value(ctx->vm)), false;
+        return (*out = js_oom_error(ctx)), false;
     if (!js_get_property(ctx, o, js_value_from_cell(&k->gc), out))
         return (*out = js_take_error(ctx)), false;
     return true;
@@ -366,7 +366,7 @@ static int array_step(JsContext *ctx, JsIterObj *it, JsValue *out) {
     *out = pair(ctx, js_number(i), v);
     js_gc_unprotect(vm, &v);
     if (js_is_undefined(*out))
-        return (*out = js_oom_value(vm)), -1;
+        return (*out = js_oom_error(ctx)), -1;
     return 1;
 }
 
@@ -400,7 +400,7 @@ int js_iterobj_step(JsContext *ctx, JsIterObj *it, JsValue *out) {
         } else {
             *out = pair(ctx, m->keys[i], m->values[i]); /* both held by the rooted map */
             if (js_is_undefined(*out))
-                return (*out = js_oom_value(vm)), -1;
+                return (*out = js_oom_error(ctx)), -1;
         }
         return 1;
     }
@@ -422,7 +422,7 @@ int js_iterobj_step(JsContext *ctx, JsIterObj *it, JsValue *out) {
         } else {
             *out = pair(ctx, s->items[i], s->items[i]);
             if (js_is_undefined(*out))
-                return (*out = js_oom_value(vm)), -1;
+                return (*out = js_oom_error(ctx)), -1;
         }
         return 1;
     }
@@ -448,7 +448,7 @@ int js_iterobj_step(JsContext *ctx, JsIterObj *it, JsValue *out) {
         }
         JsString *ch = code_point_at(vm, s, &it->index);
         if (!ch)
-            return (*out = js_oom_value(vm)), -1;
+            return (*out = js_oom_error(ctx)), -1;
         *out = js_value_from_cell(&ch->gc);
         return 1;
     }
@@ -524,7 +524,7 @@ static bool iter_next(JsContext *ctx, JsValue tv, JsValue *r, int fam) {
         return (*r = v), false;
     *r = js_iter_result(ctx, rc ? v : js_undefined(), rc == 0);
     if (js_is_undefined(*r))
-        return (*r = js_oom_value(ctx->vm)), false;
+        return (*r = js_oom_error(ctx)), false;
     return true;
 }
 
@@ -580,7 +580,7 @@ static bool get_direct(JsContext *ctx, JsValue o, JsValue *src) {
     *src = js_iterobj_new(ctx, JS_ITER_RECORD, o, next, 0);
     js_gc_unprotect(ctx->vm, &next);
     if (js_is_undefined(*src))
-        return (*src = js_oom_value(ctx->vm)), false;
+        return (*src = js_oom_error(ctx)), false;
     return true;
 }
 
@@ -644,7 +644,7 @@ int js_iter_next(JsContext *ctx, JsIterCursor *c, JsValue *out) {
         }
         JsString *ch = code_point_at(ctx->vm, s, &c->i);
         if (!ch)
-            return (*out = js_oom_value(ctx->vm)), -1;
+            return (*out = js_oom_error(ctx)), -1;
         *out = js_value_from_cell(&ch->gc);
         return 1;
     }
@@ -729,7 +729,7 @@ static bool close_direct(JsContext *ctx, JsValue src, uint32_t i, bool throwing,
     }
     JsValue it = js_iterobj_new(ctx, str ? JS_ITER_STRING : JS_ITER_ARRAY_VALUES, src, js_undefined(), i);
     if (js_is_undefined(it))
-        return throwing || ((*err = js_oom_value(vm)), false);
+        return throwing || ((*err = js_oom_error(ctx)), false);
     js_gc_protect(vm, &it);
     bool ok = close_object(ctx, it, throwing, syntax, err);
     js_gc_unprotect(vm, &it);
@@ -978,7 +978,7 @@ static int helper_run(JsContext *ctx, JsIterObj *h, JsValue *out) {
                 /* a value passed over, with no instruction between it and the next to pay for
                  * it or to stop at: about 10 ns (lamassu_internal.h) */
                 if (js_work_over(32)) {
-                    *out = js_oom_value(ctx->vm);
+                    *out = js_oom_error(ctx);
                     return -1;
                 }
             }
@@ -1058,7 +1058,7 @@ static bool helper_return(JsContext *ctx, JsValue tv, const JsValue *args, int a
     if (!ok)
         return false;
     *r = js_iter_result(ctx, js_undefined(), true);
-    return js_is_undefined(*r) ? ((*r = js_oom_value(ctx->vm)), false) : true;
+    return js_is_undefined(*r) ? ((*r = js_oom_error(ctx)), false) : true;
 }
 
 /* %WrapForValidIteratorPrototype%.return: the wrapped iterator's return, if it has one */
@@ -1073,7 +1073,7 @@ static bool wrap_return(JsContext *ctx, JsValue tv, const JsValue *args, int arg
         return (*r = ret), false;
     if (js_is_undefined(ret) || js_is_null(ret)) {
         *r = js_iter_result(ctx, js_undefined(), true);
-        return js_is_undefined(*r) ? ((*r = js_oom_value(ctx->vm)), false) : true;
+        return js_is_undefined(*r) ? ((*r = js_oom_error(ctx)), false) : true;
     }
     if (!js_is_function(ret))
         return (*r = js_error_fmt(ctx, "TypeError: '%v' returned for property 'return' of object '%v' is not a function",
@@ -1131,7 +1131,7 @@ static bool make_helper(JsContext *ctx, JsValue tv, const JsValue *args, int arg
     JsValue hv = js_iterobj_new(ctx, JS_ITER_HELPER, src, fn, 0);
     js_gc_unprotect(ctx->vm, &src);
     if (js_is_undefined(hv))
-        return (*r = js_oom_value(ctx->vm)), false;
+        return (*r = js_oom_error(ctx)), false;
     JsIterObj *h = (JsIterObj *)js_value_object(hv);
     h->op = (uint8_t)op;
     h->count = count;
@@ -1173,7 +1173,7 @@ static bool run_iterator(JsContext *ctx, JsValue tv, const JsValue *args, int ar
     if (mode == RUN_TO_ARRAY) {
         JsObject *a = js_array_new_cell(ctx, 0);
         if (!a) {
-            *r = js_oom_value(vm);
+            *r = js_oom_error(ctx);
             ok = false;
         } else {
             acc = js_value_from_cell(&a->gc);
@@ -1202,7 +1202,7 @@ static bool run_iterator(JsContext *ctx, JsValue tv, const JsValue *args, int ar
         }
         if (mode == RUN_TO_ARRAY) {
             if (!js_array_append_safe(vm, js_value_object(acc), v)) {
-                *r = js_oom_value(vm);
+                *r = js_oom_error(ctx);
                 ok = false;
             }
             continue;
@@ -1293,7 +1293,7 @@ static bool it_from(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
     JsValue o = ARG(0);
     if (js_is_string(o)) {
         *r = js_iterobj_new(ctx, JS_ITER_STRING, o, js_undefined(), 0);
-        return js_is_undefined(*r) ? ((*r = js_oom_value(vm)), false) : true;
+        return js_is_undefined(*r) ? ((*r = js_oom_error(ctx)), false) : true;
     }
     if (!is_obj(o))
         return (*r = js_error_from_ascii(ctx, "TypeError: Iterator.from called on non-object")), false;
@@ -1314,7 +1314,7 @@ static bool it_from(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
         *r = js_iterobj_new(ctx, JS_ITER_WRAP, iter, next, 0);
         js_gc_unprotect(vm, &next);
         if (js_is_undefined(*r)) {
-            *r = js_oom_value(vm);
+            *r = js_oom_error(ctx);
             ok = false;
         }
     }
@@ -1334,7 +1334,7 @@ static bool it_concat(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
     }
     JsObject *items = js_array_new_cell(ctx, (uint32_t)argc);
     if (!items)
-        return (*r = js_oom_value(vm)), false;
+        return (*r = js_oom_error(ctx)), false;
     for (int i = 0; i < argc; i++)
         items->elems[items->elem_count++] = args[i];
     JsValue iv = js_value_from_cell(&items->gc);
@@ -1342,7 +1342,7 @@ static bool it_concat(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
     JsValue hv = js_iterobj_new(ctx, JS_ITER_HELPER, js_undefined(), iv, 0);
     js_gc_unprotect(vm, &iv);
     if (js_is_undefined(hv))
-        return (*r = js_oom_value(vm)), false;
+        return (*r = js_oom_error(ctx)), false;
     ((JsIterObj *)js_value_object(hv))->op = JS_HELPER_CONCAT;
     *r = hv;
     return true;
@@ -1355,7 +1355,7 @@ bool js_array_iter_method(JsContext *ctx, JsValue tv, JsIterKind kind, JsValue *
         return (*r = js_error_from_ascii(ctx, "TypeError: Cannot convert undefined or null to object")),
                false;
     *r = js_iterobj_new(ctx, kind, tv, js_undefined(), 0);
-    return js_is_undefined(*r) ? ((*r = js_oom_value(ctx->vm)), false) : true;
+    return js_is_undefined(*r) ? ((*r = js_oom_error(ctx)), false) : true;
 }
 
 /* ---- registration ---- */
@@ -1415,7 +1415,7 @@ bool js_iter_ctor_accessor(JsContext *ctx, bool set, JsValue recv, JsValue arg, 
     js_gc_unprotect(vm, &arg);
     js_gc_unprotect(vm, &recv);
     if (!ok) {
-        *out = js_is_undefined(ctx->pending_error) ? js_oom_value(vm) : js_take_error(ctx);
+        *out = js_is_undefined(ctx->pending_error) ? js_oom_error(ctx) : js_take_error(ctx);
         return false;
     }
     return true;
@@ -1522,7 +1522,7 @@ bool js_group_by(JsContext *ctx, JsValue items, JsValue cb, bool property_keys, 
             key = js_normalize_map_key(key);
         }
         if (!add(ctx, groups, key, v)) {
-            *r = js_oom_value(vm);
+            *r = js_oom_error(ctx);
             ok = false;
             break;
         }

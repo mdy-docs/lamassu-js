@@ -359,7 +359,7 @@ void js_promise_resolve_with(JsContext *ctx, JsPromise *p, JsValue value) {
     if (!queue) {
         JsValue key = key_then(ctx);
         if (!js_is_string(key) || !js_get_property(ctx, value, key, &then)) {
-            JsValue e = js_is_undefined(ctx->pending_error) ? js_oom_value(vm) : js_take_error(ctx);
+            JsValue e = js_is_undefined(ctx->pending_error) ? js_oom_error(ctx) : js_take_error(ctx);
             js_promise_reject(ctx, p, e);
         } else if (!js_is_function(then)) {
             js_promise_fulfill(ctx, p, value);
@@ -370,7 +370,7 @@ void js_promise_resolve_with(JsContext *ctx, JsPromise *p, JsValue value) {
     if (queue) {
         JsJob *job = job_new(vm);
         if (!job) {
-            js_promise_reject(ctx, p, js_oom_value(vm));
+            js_promise_reject(ctx, p, js_oom_error(ctx));
         } else {
             job->kind = RX_THENABLE;
             job->value = value;
@@ -581,7 +581,7 @@ size_t js_promise_error_stack(JsContext *ctx, JsValue promise, JsStackFrame *out
 #define ARG(i) ((i) < argc ? args[i] : js_undefined())
 
 static bool nthrow(JsContext *ctx, JsValue *r, const char *msg) {
-    *r = js_error_from_ascii(ctx, msg); /* Error object; string on OOM */
+    *r = js_error_from_ascii(ctx, msg); /* an Error: the one kept for a full heap at worst */
     return false;
 }
 
@@ -1344,7 +1344,7 @@ static bool combinator(JsContext *ctx, JsValue tv, const JsValue *args, int argc
     /* IfAbruptRejectPromise, after IteratorClose when the iterator was left before its end.
      * Out of memory still stops the script. */
     bool ok = true;
-    if (failed && err.bits == js_oom_value(vm).bits)
+    if (failed && js_error_kept(err)) /* no room even for the error: js_oom_error */
         oom = true;
     if (oom) {
         ok = nthrow(ctx, r, "out of memory");
@@ -1389,7 +1389,7 @@ static void run_thenable_job(JsContext *ctx, JsJob *job) {
     if (native_then && promise_plain(ctx, js_value_promise(job->value))) {
         JsReaction *rx = reaction_alloc(ctx);
         if (!rx) {
-            js_promise_reject(ctx, job->result, js_oom_value(ctx->vm));
+            js_promise_reject(ctx, job->result, js_oom_error(ctx));
             return;
         }
         rx->kind = RX_THEN;
@@ -1400,7 +1400,7 @@ static void run_thenable_job(JsContext *ctx, JsJob *job) {
     }
     JsValue pv = js_value_from_cell(&job->result->gc), resolve, reject, res;
     if (!resolving_functions(ctx, pv, &resolve, &reject)) {
-        js_promise_reject(ctx, job->result, js_oom_value(ctx->vm));
+        js_promise_reject(ctx, job->result, js_oom_error(ctx));
         return;
     }
     js_gc_protect(ctx->vm, &resolve);

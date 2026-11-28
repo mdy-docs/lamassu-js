@@ -15,9 +15,10 @@
  *
  * Every engine-raised error goes through js_error_from_ascii /
  * js_error_from_cell, so guest code handles engine and script errors
- * uniformly: `catch (e) { e.name; e.message; }`. Both fall back to the
- * plain string when the Error object cannot be allocated (out of memory),
- * so a throw never silently loses its text.
+ * uniformly: `catch (e) { e.name; e.message; }`. When the Error object
+ * cannot be allocated (out of memory), both give the error the context keeps
+ * for that, `Error: out of memory` (js_oom_error): what is thrown is always
+ * an Error.
  */
 
 #include "lamassu_internal.h"
@@ -43,6 +44,13 @@ void js_error_set_origin(JsContext *ctx, JsValue v, JsString *specifier, uint32_
 /* The getter (SET false) and setter of an error's `stack` accessor, for js_accessor_call */
 bool js_error_stack_accessor(JsContext *ctx, bool set, JsValue recv, JsValue arg, JsValue *out);
 
+/* The error kept for a full heap: js_oom_error (js_bytecode.h) gives it. Whether V is one, out
+ * of memory with no room for its error: */
+bool js_error_kept(JsValue v);
+bool js_oom_reserve(JsContext *ctx);   /* js_context_new's last step */
+void js_oom_gc_given(JsVm *vm);        /* the collector, before its sweep */
+void js_oom_gc_refill(JsVm *vm, bool room_wanted); /* and after it */
+
 /* New error object of `kind`; `message` may be NULL (inherits ""). Roots
  * `message` itself. undefined on OOM. */
 JsValue js_error_new(JsContext *ctx, JsErrorKind kind, JsString *message);
@@ -52,8 +60,8 @@ JsValue js_aggregate_error_new(JsContext *ctx, JsObject *errors, const char *mes
 
 /* Engine-raised error from "Name: message" text: a leading standard error
  * name selects the kind (else JS_ERROR_PLAIN) and the remainder becomes the
- * message. Returns the error object, or the bare string on OOM, or the
- * VM's prebuilt "out of memory" value when not even that could be allocated. */
+ * message. Returns the error object, or on OOM the error kept for it
+ * (js_oom_error). */
 JsValue js_error_from_ascii(JsContext *ctx, const char *msg); /* <=128 chars */
 JsValue js_error_from_cell(JsContext *ctx, JsString *msg);
 

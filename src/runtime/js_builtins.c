@@ -206,7 +206,7 @@ static JsValue sb_finish(StrBuf *sb) {
 /* ---- throwing from a native ---- */
 
 static bool native_throw(JsContext *ctx, JsValue *result, const char *msg) {
-    *result = js_error_from_ascii(ctx, msg); /* Error object; string on OOM */
+    *result = js_error_from_ascii(ctx, msg); /* an Error: the one kept for a full heap at worst */
     return false;
 }
 
@@ -4189,7 +4189,7 @@ static bool call_joined(JsContext *ctx, JsValue fn, JsValue self, const JsValue 
         return js_call(ctx, fn, self, NULL, 0, r);
     JsValue *buf = js_realloc_safe(ctx->vm, NULL, 0, n * sizeof *buf);
     if (!buf) {
-        *r = js_oom_value(ctx->vm);
+        *r = js_oom_error(ctx);
         return false;
     }
     for (uint32_t i = 0; i < npre; i++)
@@ -4257,7 +4257,7 @@ static bool fm_bind(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
     JsVm *vm = ctx->vm;
     JsValue state = js_array_new(ctx, (uint32_t)(argc > 0 ? argc + 1 : 2));
     if (js_is_undefined(state)) {
-        *r = js_oom_value(vm);
+        *r = js_oom_error(ctx);
         return false;
     }
     js_gc_protect(vm, &state);
@@ -4268,7 +4268,7 @@ static bool fm_bind(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
     JsValue fn = ok ? js_bound_native_new(ctx, js_bind_call, state) : js_undefined();
     js_gc_unprotect(vm, &state);
     if (js_is_undefined(fn)) {
-        *r = js_oom_value(vm);
+        *r = js_oom_error(ctx);
         return false;
     }
     /* Its length is the target's own `length` less the arguments bound, and its name "bound "
@@ -5349,8 +5349,10 @@ static bool json_stringify(JsContext *ctx, JsValue tv, const JsValue *args, int 
     }
     if (ok && js_is_function(s.replacer)) { /* the replacer's first `this`: {"": value} */
         wrapper = js_object_new(ctx);
+        /* a GC safe point (the wrapper, the key and the value are rooted): a heap full of what a
+         * script dropped refused the wrapper's table otherwise */
         ok = js_is_object(wrapper) &&
-             js_map_set(ctx->vm, &js_value_object(wrapper)->props, js_value_string(empty), ARG(0));
+             js_map_set_safe(ctx->vm, &js_value_object(wrapper)->props, js_value_string(empty), ARG(0));
     }
     bool em = false;
     if (ok)
@@ -5789,7 +5791,7 @@ static bool json_value_body(JsonP *p, JsValue *out, JsValue *snap) {
 static JsValue json_error(JsContext *ctx, const JsonP *p) {
     JsVm *vm = ctx->vm;
     if (p->err == JE_OOM)
-        return js_oom_value(vm);
+        return js_oom_error(ctx);
     if (p->err == JE_DEPTH)
         return js_error_from_ascii(ctx, "RangeError: Maximum call stack size exceeded");
     if (p->err == JE_END || p->err == JE_NONE)
@@ -5828,7 +5830,7 @@ static JsValue json_error(JsContext *ctx, const JsonP *p) {
     js_gc_protect(vm, &cv);
     JsValue e = tok && ctxs ? js_error_fmt(ctx, "SyntaxError: Unexpected token '%v', %s\"%v\"%s is not valid JSON",
                                            tv, before ? "..." : "", cv, after ? "..." : "")
-                            : js_oom_value(vm);
+                            : js_oom_error(ctx);
     js_gc_unprotect(vm, &cv);
     js_gc_unprotect(vm, &tv);
     return e;
@@ -6984,7 +6986,7 @@ JsObject *js_iterable_to_array(JsContext *ctx, JsValue v, JsValue *err) {
     js_gc_protect(vm, &av);
     bool ok = a != NULL;
     if (!ok)
-        *err = js_oom_value(vm);
+        *err = js_oom_error(ctx);
     JsValue item;
     int rc;
     while (ok && (rc = js_iter_next(ctx, &cur, &item)) != 0) {
@@ -6992,7 +6994,7 @@ JsObject *js_iterable_to_array(JsContext *ctx, JsValue v, JsValue *err) {
             *err = item;
             ok = false;
         } else if (!js_array_append_safe(vm, a, item)) {
-            *err = js_oom_value(vm);
+            *err = js_oom_error(ctx);
             ok = false;
         }
     }

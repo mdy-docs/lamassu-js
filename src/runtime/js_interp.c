@@ -79,11 +79,11 @@ void js_set_error(JsContext *ctx, JsValue error) { ctx->pending_error = error; }
 JsValue js_take_error(JsContext *ctx) {
     JsValue e = ctx->pending_error;
     ctx->pending_error = js_undefined();
-    return js_is_undefined(e) ? js_oom_value(ctx->vm) : e;
+    return js_is_undefined(e) ? js_oom_error(ctx) : e;
 }
 
 static bool fail_oom(JsContext *ctx) {
-    ctx->pending_error = js_oom_value(ctx->vm);
+    ctx->pending_error = js_oom_error(ctx);
     return false;
 }
 
@@ -164,7 +164,7 @@ bool js_to_primitive(JsContext *ctx, JsValue v, int hint, JsValue *out) {
         m = js_undefined();
         if (!js_is_string(key) || !js_get_property(ctx, v, key, &m)) { /* a namespace's export may throw */
             if (js_is_undefined(ctx->pending_error))
-                ctx->pending_error = js_oom_value(vm);
+                ctx->pending_error = js_oom_error(ctx);
             done = true;
             break;
         }
@@ -2081,7 +2081,7 @@ __attribute__((noinline)) static bool construct_native(JsContext *ctx, JsFiber *
     if (nf->ctor == JS_CTOR_ORDINARY) {
         JsValue thisv = construct_this(ctx, &nf->gc); /* nf is the callee, on the stack */
         if (!js_is_object(thisv)) {
-            *res = js_oom_value(ctx->vm);
+            *res = js_oom_error(ctx);
             return false;
         }
         fb->stack[nb - 1] = thisv;
@@ -2098,8 +2098,10 @@ __attribute__((noinline)) static bool construct_native(JsContext *ctx, JsFiber *
  * recorded. Out of line, to keep the interpreter loop small. */
 __attribute__((noinline)) static void record_raise(JsContext *ctx, JsFiber *fb) {
     fb->trace_count = capture_trace(fb, fb->trace, JS_TRACE_MAX);
-    if (!js_error_capture_pending(ctx, fb->error))
-        fb->error = js_oom_value(ctx->vm);
+    if (!js_error_capture_pending(ctx, fb->error)) {
+        fb->error = js_oom_error(ctx);
+        js_error_capture_pending(ctx, fb->error); /* into the room it came with: cannot fail */
+    }
 }
 
 /* `delete o[key]` on an object neither sealed nor frozen. False on OOM. */
@@ -2176,7 +2178,7 @@ __attribute__((noinline)) static int instance_of(JsContext *ctx, JsValue v, JsVa
         if (p.bits == proto.bits)
             return 1;
         if (js_chain_step(&depth)) {
-            *err = js_oom_value(ctx->vm);
+            *err = js_oom_error(ctx);
             return -1;
         }
     }
@@ -2302,16 +2304,6 @@ JsTrace *js_raise_trace(JsContext *ctx) {
     return t;
 }
 
-/*
- * Building the error message allocates, so at the moment it matters most --
- * reporting that allocation failed -- it can fail too. Fall back to the string
- * built at VM startup rather than throwing `undefined`, which told a host that
- * something went wrong but not what.
- */
-JsValue js_oom_value(JsVm *vm) {
-    return vm->oom_error ? js_value_from_cell(&vm->oom_error->gc) : js_undefined();
-}
-
 /* Engine-raised errors are Error objects (js_error.h); the "Name: " prefix of
  * the message selects the subclass. Falls back to the bare string on OOM. */
 /* RT_THROW. Its "out of memory" sites follow the calls that fail on out of memory, and those calls
@@ -2362,7 +2354,7 @@ static void fiber_throw_units(JsContext *ctx, JsFiber *fb, const char *prefix,
         buf[n++] = (uint16_t)(unsigned char)suffix[i];
     JsString *s = js_string_cell_new(vm, buf, (uint32_t)total);
     js_realloc_raw(vm, buf, total * sizeof(uint16_t), 0);
-    fb->error = s ? js_error_from_cell(ctx, s) : js_oom_value(vm);
+    fb->error = s ? js_error_from_cell(ctx, s) : js_oom_error(ctx);
     fb->failed = true;
 }
 
@@ -2757,7 +2749,7 @@ static void fiber_throw_read(JsContext *ctx, JsFiber *fb, const JsFunctionCell *
             js_gc_protect(vm, &sv);
             e = src ? js_error_fmt(ctx, "TypeError: Cannot destructure property '%v' of '%v' as it is %v.",
                                    key, sv, base)
-                    : js_oom_value(vm);
+                    : js_oom_error(ctx);
             js_gc_unprotect(vm, &sv);
         } else { /* no text to name it by: V8 names it by its type */
             e = js_error_fmt(ctx, "TypeError: Cannot destructure property '%v' of '%t' as it is %v.",
@@ -3606,18 +3598,15 @@ run:; /* (re)load the top frame */
             }
             case JS_OP_TYPEOF: {
                 JsValue v = PEEK(0);
-                const char *t;
-                if (js_is_number(v)) t = "number";
-                else if (js_is_string(v)) t = "string";
-                else if (js_is_bool(v)) t = "boolean";
-                else if (js_is_undefined(v)) t = "undefined";
-                else if (js_is_function(v)) t = "function";
-                else if (js_is_bigint(v)) t = "bigint";
-                else t = "object";
-                JsString *s = js_ascii_cell(vm, t);
-                if (!s)
-                    RT_THROW("out of memory");
-                PEEK(0) = js_value_from_cell(&s->gc);
+                int t;
+                if (js_is_number(v)) t = JS_TYPEOF_NUMBER;
+                else if (js_is_string(v)) t = JS_TYPEOF_STRING;
+                else if (js_is_bool(v)) t = JS_TYPEOF_BOOLEAN;
+                else if (js_is_undefined(v)) t = JS_TYPEOF_UNDEFINED;
+                else if (js_is_function(v)) t = JS_TYPEOF_FUNCTION;
+                else if (js_is_bigint(v)) t = JS_TYPEOF_BIGINT;
+                else t = JS_TYPEOF_OBJECT;
+                PEEK(0) = js_value_from_cell(&ctx->typeof_strs[t]->gc); /* made with the context */
                 break;
             }
             case JS_OP_TO_STRING: {
@@ -4416,6 +4405,10 @@ on_error:
         }
         fb->sp = t.sp;
         S[fb->sp++] = fb->error;
+        /* the handler's now, and no longer the fiber's: kept, a caught error lived as long as the
+         * fiber or until its next raise, and with it all its frames name (the array a refused
+         * push was to, a heap's worth once out of memory) */
+        fb->error = js_undefined();
         fb->failed = false;
         fb->frames[fb->frame_count - 1].ip = t.target;
         ctx->raise_fresh = false; /* caught: what the script throws from here on is another raise */
@@ -4860,7 +4853,7 @@ bool js_call(JsContext *ctx, JsValue fn, JsValue this_val, const JsValue *args,
         /* a native calling a native, with no instruction between them to pay or to stop: the
          * call is counted, and is not made once the budget is spent */
         if (js_work_over(JS_WORK_CALL - JS_WORK_NATIVE)) { /* call_native counts the rest */
-            *result = js_oom_value(ctx->vm);
+            *result = js_oom_error(ctx);
             return false;
         }
         return call_native(ctx, ctx->fiber, nf, this_val, args, argc, false, result);
@@ -4902,7 +4895,7 @@ bool js_construct(JsContext *ctx, JsValue fn, const JsValue *args, int argc, JsV
             if (!na) {
                 *result = (uint32_t)argc + extra > JS_MAX_CALL_ARGS
                               ? js_error_from_ascii(ctx, "RangeError: too many function arguments")
-                              : js_oom_value(vm);
+                              : js_oom_error(ctx);
                 goto done;
             }
             memcpy(na, b->elems + 2, extra * sizeof(JsValue));
@@ -4928,7 +4921,7 @@ bool js_construct(JsContext *ctx, JsValue fn, const JsValue *args, int argc, JsV
     }
     JsValue thisv = construct_this(ctx, c);
     if (!js_is_object(thisv)) {
-        *result = js_oom_value(vm);
+        *result = js_oom_error(ctx);
         goto done;
     }
     js_gc_protect(vm, &thisv);
@@ -4975,7 +4968,7 @@ int js_species(JsContext *ctx, JsValue o, const JsNative *dflt, JsValue *out) {
     JsString *k = js_ascii_cell(ctx->vm, "constructor");
     JsValue c;
     if (!k)
-        return (*out = js_oom_value(ctx->vm)), -1;
+        return (*out = js_oom_error(ctx)), -1;
     if (!js_get_property(ctx, o, js_value_from_cell(&k->gc), &c))
         return (*out = js_take_error(ctx)), -1;
     if (js_is_undefined(c))
@@ -4999,7 +4992,7 @@ int js_array_species(JsContext *ctx, JsValue o, JsValue *out) {
     JsString *k = js_ascii_cell(ctx->vm, "constructor");
     JsValue c;
     if (!k)
-        return (*out = js_oom_value(ctx->vm)), -1;
+        return (*out = js_oom_error(ctx)), -1;
     if (!js_get_property(ctx, o, js_value_from_cell(&k->gc), &c))
         return (*out = js_take_error(ctx)), -1;
     if (js_is_undefined(c))
@@ -5129,9 +5122,19 @@ JsValue js_run_module(JsContext *ctx, JsValue fnv) {
     if (!is_async) {
         /* Sync module: run to completion, drain microtasks it scheduled
          * (e.g. Promise.resolve().then(...) at top level), and wrap the
-         * outcome in an already-settled promise. */
+         * outcome in an already-settled promise. The promise is made first: a body that ran
+         * out of memory may leave the heap full of what its error still holds (the closures
+         * its frames name), and the error must still reach the host. */
+        JsValue clv = js_value_from_cell(&cl->gc);
+        js_gc_protect(vm, &clv);
+        JsPromise *p = js_promise_alloc(ctx);
+        js_gc_unprotect(vm, &clv);
+        if (!p)
+            return js_undefined();
+        JsValue pv = js_value_from_cell(&p->gc);
+        js_gc_protect(vm, &pv);
         JsValue result;
-        bool ok = run_closure(ctx, cl, js_undefined(), NULL, 0, false, &result);
+        bool ok = run_closure(ctx, (JsClosure *)js_value_cell(clv), js_undefined(), NULL, 0, false, &result);
         /* where the body threw, kept before the jobs raise anything of their own (a cell, held
          * as a value only to root it) */
         JsTrace *thrown = !ok && ctx->raise_fresh ? js_raise_trace(ctx) : NULL;
@@ -5139,11 +5142,9 @@ JsValue js_run_module(JsContext *ctx, JsValue fnv) {
         js_gc_protect(vm, &result); /* the jobs allocate: the completion value must survive them */
         js_gc_protect(vm, &held);
         js_run_jobs(ctx);
-        JsPromise *p = js_promise_alloc(ctx);
         js_gc_unprotect(vm, &held);
         js_gc_unprotect(vm, &result);
-        if (!p)
-            return js_undefined();
+        js_gc_unprotect(vm, &pv);
         if (ok) {
             js_promise_fulfill(ctx, p, result);
         } else {

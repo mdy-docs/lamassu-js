@@ -1,5 +1,6 @@
 #include "js_bytecode.h" /* js_builtins_init */
 #include "lamassu_internal.h"
+#include "js_error.h"
 #include "js_weak.h" /* js_weak_vm_free */
 #include "js_pool.h"
 
@@ -153,32 +154,6 @@ JsVm *js_vm_new(const JsVmConfig *cfg) {
         return NULL;
     }
     vm->roots_cap = JS_ROOTS_INIT_CAP;
-    /*
-     * Build the out-of-memory error now, while there is memory to build it
-     * with (see js_oom_value). It is deliberately NOT a collectable cell: it is
-     * kept off vm->cells, so sweep never sees it, nothing has to root it, and
-     * it cannot be reclaimed at the one moment it is needed. That also keeps it
-     * out of js_gc_live_cells, which stays a count of guest-visible objects.
-     * Freed in js_vm_free.
-     */
-    static const char oom_msg[] = "out of memory";
-    size_t oom_len = sizeof oom_msg - 1;
-    JsString *oe = js_realloc_internal(vm, NULL, 0,
-                                       sizeof(JsString) + oom_len * sizeof(uint16_t));
-    if (!oe) {
-        js_realloc_internal(vm, vm->roots, vm->roots_cap * sizeof *vm->roots, 0);
-        fn(ud, vm, sizeof *vm, 0);
-        return NULL;
-    }
-    oe->gc.kind = JS_KIND_STRING;
-    oe->gc.mark = 1; /* never swept, but harmless if a mark pass reaches it */
-    oe->gc.next = NULL;
-    oe->length = (uint32_t)oom_len;
-    oe->interned = false;
-    for (size_t i = 0; i < oom_len; i++)
-        oe->units[i] = (uint16_t)(unsigned char)oom_msg[i];
-    oe->hash = js_units_hash(oe->units, oom_len, vm->hash_seed);
-    vm->oom_error = oe;
     return vm;
 }
 
@@ -196,10 +171,6 @@ void js_vm_free(JsVm *vm) {
     }
     vm->cells = NULL;
     js_atoms_free(vm);
-    /* Not on vm->cells, so the sweep above did not free it. */
-    js_realloc_internal(vm, vm->oom_error,
-                        sizeof(JsString) + (size_t)vm->oom_error->length * sizeof(uint16_t),
-                        0);
     js_realloc_internal(vm, vm->roots, vm->roots_cap * sizeof *vm->roots, 0);
     js_realloc_internal(vm, vm->mark_stack, vm->mark_cap * sizeof *vm->mark_stack, 0);
     js_weak_vm_free(vm);
@@ -295,6 +266,9 @@ JsContext *js_context_new(JsVm *vm) {
     memset(ctx->accessor_fns, 0, sizeof ctx->accessor_fns);
     memset(ctx->intact, 0, sizeof ctx->intact);
     memset(ctx->species_ctors, 0, sizeof ctx->species_ctors);
+    ctx->oom_spare = ctx->oom_given = NULL;
+    memset(ctx->oom_strs, 0, sizeof ctx->oom_strs);
+    memset(ctx->typeof_strs, 0, sizeof ctx->typeof_strs);
     ctx->array_proto = NULL;
     ctx->regexp_proto = NULL;
     ctx->date_proto = NULL;
@@ -394,6 +368,26 @@ JsContext *js_context_new(JsVm *vm) {
      * it inherit Object.prototype like any other ordinary object, so wire
      * it up now that one exists. */
     ctx->globals->proto = js_value_from_cell(&ctx->object_proto->gc);
+    /* `typeof`'s answers, each rooted by the context before the next is made */
+    static const char *const type_names[JS_TYPEOF__COUNT] = {
+        "number", "string", "boolean", "undefined", "function", "bigint", "object"};
+    for (int i = 0; i < JS_TYPEOF__COUNT; i++) {
+        uint16_t u[10];
+        size_t n = strlen(type_names[i]);
+        for (size_t k = 0; k < n; k++)
+            u[k] = (uint16_t)type_names[i][k];
+        JsValue s = js_atom(vm, u, n);
+        if (!js_is_string(s)) {
+            js_context_free(ctx);
+            return NULL;
+        }
+        ctx->typeof_strs[i] = js_value_string(s);
+    }
+    /* The error out of memory is reported with, made while there is room for it */
+    if (!js_oom_reserve(ctx)) {
+        js_context_free(ctx);
+        return NULL;
+    }
     return ctx;
 }
 

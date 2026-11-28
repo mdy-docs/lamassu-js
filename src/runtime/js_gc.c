@@ -1,5 +1,6 @@
 #include "js_bytecode.h" /* js_gc_mark_jobs */
 #include "lamassu_internal.h"
+#include "js_error.h"
 #include "js_date.h"
 #include "js_mapobj.h"
 #include "js_setobj.h"
@@ -290,7 +291,8 @@ void js_gc_free_cell(JsVm *vm, JsGcCell *c, bool remove_atoms) {
             size = js_host_object_release(vm, o);
         if (o->obj_kind == JS_OBJ_ERROR) {
             JsErrorObject *e = (JsErrorObject *)o;
-            js_realloc_raw(vm, e->frames, (size_t)e->frame_count * sizeof *e->frames, 0);
+            js_realloc_raw(vm, e->frames,
+                           (size_t)(e->frame_keep ? e->frame_keep : e->frame_count) * sizeof *e->frames, 0);
             size = sizeof *e;
         }
         break;
@@ -378,6 +380,7 @@ void js_gc_collect(JsVm *vm) {
     if (vm->gc_running || vm->gc_suspended)
         return;
     vm->gc_running = true;
+    bool room_wanted = vm->gc_wanted; /* a request the heap limit refused is waiting on this */
     vm->gc_wanted = false;
     vm->mark_overflow = false;
     vm->gc_marked = vm->gc_traced = vm->gc_visits = 0;
@@ -417,6 +420,16 @@ void js_gc_collect(JsVm *vm) {
         for (int i = 0; i < JS_SPECIES__COUNT; i++)
             if (ctx->species_ctors[i])
                 js_gc_mark_cell(vm, &ctx->species_ctors[i]->gc);
+        /* the error kept for a full heap, and what it is made of; not the one given
+         * (oom_given), which lives while something else holds it: js_oom_gc_given */
+        if (ctx->oom_spare)
+            js_gc_mark_cell(vm, &ctx->oom_spare->gc);
+        for (int i = 0; i < JS_OOM_STR__COUNT; i++)
+            if (ctx->oom_strs[i])
+                js_gc_mark_cell(vm, &ctx->oom_strs[i]->gc);
+        for (int i = 0; i < JS_TYPEOF__COUNT; i++)
+            if (ctx->typeof_strs[i])
+                js_gc_mark_cell(vm, &ctx->typeof_strs[i]->gc);
         if (ctx->array_proto)
             js_gc_mark_cell(vm, &ctx->array_proto->gc);
         if (ctx->regexp_proto)
@@ -453,7 +466,7 @@ void js_gc_collect(JsVm *vm) {
             js_gc_mark_value(vm, ctx->error_trace[i].specifier);
             js_gc_mark_value(vm, ctx->error_trace[i].function);
         }
-        js_gc_mark_value(vm, ctx->error_trace_value);
+        /* not error_trace_value: only compared, never read, and held weakly (below) */
         if (ctx->raise_trace)
             js_gc_mark_cell(vm, &ctx->raise_trace->gc);
         js_gc_mark_value(vm, ctx->pending_error);
@@ -520,6 +533,15 @@ void js_gc_collect(JsVm *vm) {
     js_iter_prune(vm);
     js_weak_prune(vm); /* and weak collections, refs and registries their dead entries */
     js_module_mirrors_prune(vm); /* and modules the mirrors of re-exporters that died */
+    /* The value the last raise was of, nothing else holds: a raise is only ever compared with it
+     * (a rethrow of the same value, a promise rejected by the raise), and what nothing holds can
+     * not be raised or rejected with again. Held, an error the script let go of kept what its
+     * frames name (a receiver: the array a push to was refused) until the next raise: a heap
+     * filled by an array the script had dropped stayed full. */
+    for (JsContext *ctx = vm->contexts; ctx; ctx = ctx->next)
+        if (js_value_is_cell(ctx->error_trace_value) && !js_value_cell(ctx->error_trace_value)->mark)
+            ctx->error_trace_value = js_undefined();
+    js_oom_gc_given(vm); /* an out-of-memory error nothing holds is the context's spare again */
 
     JsGcCell **link = &vm->cells;
     while (*link) {
@@ -532,6 +554,7 @@ void js_gc_collect(JsVm *vm) {
             js_gc_free_cell(vm, c, true);
         }
     }
+    js_oom_gc_refill(vm, room_wanted); /* a context without a spare is made one, room permitting */
 
     /* host memory held by what survived paces the next cycle like engine memory does */
     size_t want = (vm->bytes_live + vm->external_bytes) * 2;

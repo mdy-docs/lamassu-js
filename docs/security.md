@@ -102,6 +102,24 @@ out of memory when its heap is full of what it still holds, and not when it is
 full of what it has dropped: one that catches the error and lets go finds the
 room at its next line (`test_safe_points.c`).
 
+What it is told is always an `Error`, `Error: out of memory` with
+`JS_CAUSE_OOM`, though the moment it must be made is the one moment nothing can
+be. Each context keeps one made ahead (`js_error.c`, "the error kept for a full
+heap") and hands it out where an error cannot be built, which allocates
+nothing. When nothing holds it any more the collector makes it the one kept
+again where it stands, as first made, whatever the script did to it; while a
+script holds it, a new one is made after a collection with room to spare. Its
+limits (`test_oom.c`):
+
+- With the heap still full and the script still holding the last one, the next
+  failure throws that same object again, its stack taken anew.
+- It has room for ten frames, `Error.stackTraceLimit`'s default: a script that
+  asked for more gets ten on this error.
+- An error holds what its frames name until its stack is read, as V8's does: a
+  receiver (the array a refused `push` was to) and the closures on the stack.
+  A script that holds the error holds those, and with them what filled its
+  heap.
+
 Under a limit the collector also paces itself by the room left: the next
 collection comes when half of what was free after the last one has been used,
 however little that is, and a refusal anywhere asks for a collection at the

@@ -17,7 +17,7 @@
 #define ARG(i) ((i) < argc ? args[i] : js_undefined())
 
 static bool nthrow(JsContext *ctx, JsValue *r, const char *msg) {
-    *r = js_error_from_ascii(ctx, msg); /* Error object; string on OOM */
+    *r = js_error_from_ascii(ctx, msg); /* an Error: the one kept for a full heap at worst */
     return false;
 }
 

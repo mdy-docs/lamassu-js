@@ -327,7 +327,7 @@ static JsModule *value_module(JsValue v) {
 }
 
 static JsValue ascii_value(JsContext *ctx, const char *msg) {
-    return js_error_from_ascii(ctx, msg); /* Error object; string on OOM */
+    return js_error_from_ascii(ctx, msg); /* an Error: the one kept for a full heap at worst */
 }
 
 static JsValue mod_error_value(JsContext *ctx, const JsModError *err) {
@@ -538,7 +538,7 @@ static bool fetch_with_attributes(JsContext *ctx, JsModule *m, JsValue bound, Js
             js_gc_protect(ctx->vm, &kv);
             JsString *vs = ks ? js_string_cell_new(ctx->vm, spec->units + v0, v1 - v0) : NULL;
             reason = vs ? js_error_fmt(ctx, "TypeError: Import attribute \"%S\" with value \"%S\" is not supported", ks, vs)
-                        : js_oom_value(ctx->vm);
+                        : js_oom_error(ctx);
             js_gc_unprotect(ctx->vm, &kv);
         }
         i = v1;
@@ -546,7 +546,7 @@ static bool fetch_with_attributes(JsContext *ctx, JsModule *m, JsValue bound, Js
     if (js_is_undefined(reason) && json && !js_is_string(resolved)) {
         JsString *bs = js_string_cell_new(ctx->vm, spec->units, base);
         reason = bs ? js_error_fmt(ctx, "TypeError: Module \"%S\" is not of type \"json\"", bs)
-                    : js_oom_value(ctx->vm);
+                    : js_oom_error(ctx);
     }
     JsValue value = js_undefined();
     js_gc_protect(ctx->vm, &value);
@@ -564,10 +564,10 @@ static bool fetch_with_attributes(JsContext *ctx, JsModule *m, JsValue bound, Js
                 m->status = JS_MOD_EVALUATED;
                 js_promise_fulfill(ctx, m->fetch_promise, bound);
             } else {
-                reason = js_oom_value(ctx->vm);
+                reason = js_oom_error(ctx);
             }
         } else {
-            reason = js_oom_value(ctx->vm);
+            reason = js_oom_error(ctx);
         }
     }
     if (!js_is_undefined(reason))
@@ -603,7 +603,7 @@ static bool fetch_on_resolved(JsContext *ctx, JsValue bound, JsValue tv,
             JsValue reason = err.oom ? mod_error_value(ctx, &err)
                                      : js_error_new_ascii(ctx, JS_ERROR_SYNTAX, err.msg ? err.msg : "module error");
             if (js_is_undefined(reason))
-                reason = js_oom_value(ctx->vm);
+                reason = js_oom_error(ctx);
             module_compile_fail(ctx, m, reason, err.pos);
             return true;
         }
@@ -1469,7 +1469,7 @@ static int link_error(LinkPass *lp, const char *fmt, const ResolveFrame *f, bool
     uint32_t at_pos = f->at_pos;
     JsString *shown = js_string_cell_new(ctx->vm, spec->units, spec_len(spec));
     if (!shown) {
-        *lp->error = js_oom_value(ctx->vm);
+        *lp->error = js_oom_error(ctx);
         return -1;
     }
     *lp->error = spec_first ? js_error_fmt(ctx, fmt, shown, name) : js_error_fmt(ctx, fmt, name, shown);
@@ -1478,7 +1478,7 @@ static int link_error(LinkPass *lp, const char *fmt, const ResolveFrame *f, bool
 }
 
 static int link_oom(LinkPass *lp) {
-    *lp->error = js_oom_value(lp->ctx->vm);
+    *lp->error = js_oom_error(lp->ctx);
     return -1;
 }
 
@@ -2464,7 +2464,7 @@ static bool request_with_options(JsContext *ctx, JsString *spec, JsValue opts, J
     static const uint16_t kwith[] = {'w', 'i', 't', 'h'}, ktype[] = {'t', 'y', 'p', 'e'};
     JsValue key = js_atom(ctx->vm, kwith, 4), with = js_undefined(), type = js_undefined();
     if (!js_is_string(key) || !js_get_property(ctx, opts, key, &with)) {
-        *err = js_is_undefined(ctx->pending_error) ? js_oom_value(ctx->vm) : js_take_error(ctx);
+        *err = js_is_undefined(ctx->pending_error) ? js_oom_error(ctx) : js_take_error(ctx);
         return false;
     }
     if (js_is_undefined(with))
@@ -2497,7 +2497,7 @@ static bool request_with_options(JsContext *ctx, JsString *spec, JsValue opts, J
     (void)names;
     js_gc_unprotect(ctx->vm, &with);
     if (!ok) {
-        *err = js_is_undefined(ctx->pending_error) ? js_oom_value(ctx->vm) : js_take_error(ctx);
+        *err = js_is_undefined(ctx->pending_error) ? js_oom_error(ctx) : js_take_error(ctx);
         return false;
     }
     if (js_is_undefined(type))
@@ -2506,7 +2506,7 @@ static bool request_with_options(JsContext *ctx, JsString *spec, JsValue opts, J
     size_t total = (size_t)spec->length + 6 + ts->length;
     uint16_t *u = js_realloc_raw(ctx->vm, NULL, 0, total * sizeof *u);
     if (!u) {
-        *err = js_oom_value(ctx->vm);
+        *err = js_oom_error(ctx);
         return false;
     }
     memcpy(u, spec->units, spec->length * sizeof *u);
@@ -2520,7 +2520,7 @@ static bool request_with_options(JsContext *ctx, JsString *spec, JsValue opts, J
     js_gc_unprotect(ctx->vm, &typev);
     js_realloc_raw(ctx->vm, u, total * sizeof *u, 0);
     if (!js_is_string(a)) {
-        *err = js_oom_value(ctx->vm);
+        *err = js_oom_error(ctx);
         return false;
     }
     *out = js_value_string(a);

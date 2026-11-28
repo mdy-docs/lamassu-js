@@ -396,9 +396,9 @@ uint32_t js_context_error_pos(const JsContext *ctx);
  * ordinary TypeErrors alike, is JS_CAUSE_GUEST.
  *
  * Works on whatever a failed js_call, a rejected promise, or a catch handler
- * holds: the Error object the engine raised, or the VM's prebuilt
- * "out of memory" string it falls back to when it cannot allocate even that
- * (recognized by identity, not text). A value the guest built itself —
+ * holds: the Error object the engine raised. Out of memory is always an Error
+ * (`Error: out of memory`), even with the heap full: each context keeps one
+ * made ahead for that. A value the guest built itself —
  * `throw new RangeError('execution budget exhausted')`, `throw 'out of
  * memory'` — is JS_CAUSE_GUEST no matter what it says.
  */

@@ -26,7 +26,7 @@
 #define CAPS_MAX ((MAX_GROUPS + 1) * 2)
 
 static bool re_throw(JsContext *ctx, JsValue *r, const char *msg) {
-    *r = js_error_from_ascii(ctx, msg); /* Error object; string on OOM */
+    *r = js_error_from_ascii(ctx, msg); /* an Error: the one kept for a full heap at worst */
     return false;
 }
 
@@ -905,7 +905,7 @@ JsValue js_regexp_error(JsContext *ctx, const char *err, const uint16_t *pat, ui
     js_gc_protect(vm, &fv);
     JsValue e;
     if (!ps || !fs)
-        e = js_oom_value(vm);
+        e = js_oom_error(ctx);
     else if (is_flags)
         e = js_error_fmt(ctx, "SyntaxError: Invalid flags supplied to RegExp constructor '%v'", fv);
     else

@@ -277,6 +277,11 @@ typedef struct JsIntact {
     uint32_t pos;            /* the entry's position in holder->props when last looked up */
 } JsIntact;
 
+/* JsContext.oom_strs: the keys of an error's two own properties, and the message */
+enum { JS_OOM_STR_STACK, JS_OOM_STR_MESSAGE, JS_OOM_STR_TEXT, JS_OOM_STR__COUNT };
+enum { JS_TYPEOF_NUMBER, JS_TYPEOF_STRING, JS_TYPEOF_BOOLEAN, JS_TYPEOF_UNDEFINED,
+       JS_TYPEOF_FUNCTION, JS_TYPEOF_BIGINT, JS_TYPEOF_OBJECT, JS_TYPEOF__COUNT };
+
 /* The constructors V8 gives a [Symbol.species] getter (js_species; JsContext.species_ctors) */
 enum { JS_SPECIES_ARRAY, JS_SPECIES_MAP, JS_SPECIES_SET, JS_SPECIES_PROMISE, JS_SPECIES_REGEXP,
        JS_SPECIES__COUNT };
@@ -284,12 +289,16 @@ enum { JS_SPECIES_ARRAY, JS_SPECIES_MAP, JS_SPECIES_SET, JS_SPECIES_PROMISE, JS_
 typedef struct JsErrorObject {
     JsObject obj;
     JsValue stack;         /* JS_STACK_VALUE: the text, or whatever a script assigned */
-    JsErrorFrame *frames;  /* JS_STACK_FRAMES: raw allocation, frame_count entries */
+    JsErrorFrame *frames;  /* JS_STACK_FRAMES: raw allocation, frame_count entries (frame_keep
+                            * of them when that is set) */
     uint32_t frame_count;
     uint8_t stack_state;   /* JS_STACK_*: PENDING = made by the interpreter for a raise,
                             * captured when the raise unwinds */
     bool has_origin;       /* a syntax error a module's source gave: where in it, which V8
                             * keeps with the error too, and whatever becomes of `stack` */
+    uint8_t frame_keep;    /* 0, or the room `frames` was made with and keeps for as long as the
+                            * error lives: the error kept for a full heap (js_oom_error), whose
+                            * frames are taken with nothing left to allocate */
     uint32_t origin_pos;
     JsString *origin_spec; /* the module's specifier, or NULL */
 } JsErrorObject;
@@ -922,7 +931,8 @@ struct JsContext {
     JsStackFrame error_trace[JS_TRACE_MAX]; /* its frames, innermost first */
     uint32_t error_trace_count;
     JsValue error_trace_value; /* the error those frames belong to: a rethrow of the same value
-                                * (an await resuming with a rejection) appends its frames */
+                                * (an await resuming with a rejection) appends its frames. Held
+                                * weakly: undefined once nothing else holds it (js_gc_collect) */
     /* Whether the raise the trace is of is still on its way out: set when an error leaves a
      * fiber, and when a job hands on a rejection that has a trace (the trace is put back
      * first); cleared as soon as script code runs again (a fiber is entered, a handler catches,
@@ -973,6 +983,16 @@ struct JsContext {
     JsIntact intact[JS_INTACT__COUNT]; /* js_intact's watches. GC roots (key, value). */
     struct JsNative *species_ctors[JS_SPECIES__COUNT]; /* Array, Map, Set, Promise, RegExp: the
                              * constructors with a [Symbol.species] in V8 (js_species). GC roots. */
+    /* The error kept for a full heap (js_oom_error, js_error.c). oom_spare is a whole
+     * `Error: out of memory` no script has seen, made while there was room: a GC root.
+     * oom_given is the last one thrown, which the collector does not hold: when nothing else
+     * does either it is made the spare again, where it stands. From the end of js_context_new
+     * on there is always one or the other, which is why out of memory is always an Error. */
+    JsObject *oom_spare, *oom_given;
+    JsString *oom_strs[JS_OOM_STR__COUNT]; /* what the spare is made of. GC roots. */
+    /* What `typeof` gives (JS_TYPEOF_*), made once: the operator allocates nothing, as in V8, and
+     * so cannot fail on a full heap. GC roots. */
+    JsString *typeof_strs[JS_TYPEOF__COUNT];
 };
 
 /* A Map's or a Set's iterators not yet done (js_iter.h): what a compaction or a clear of that
@@ -1045,12 +1065,6 @@ struct JsVm {
 
     JsAtomTable atoms;
     JsContext *contexts;
-    /* Pre-built "out of memory" error, created while memory was still
-     * available. The one error the engine cannot afford to build on demand is
-     * the one that says allocation failed: fiber_throw's own string allocation
-     * fails too, and the run then rejected with `undefined` — a host could see
-     * that something went wrong but not what. */
-    JsString *oom_error;
     /* A compile error whose text is built (V8's "Unexpected token ';'"): the message a
      * compile entry point hands back points here, valid until the next compile on this VM. */
     char compile_error[256];
@@ -1389,6 +1403,8 @@ static inline bool js_intact(JsContext *ctx, unsigned id) {
 JsValue js_map_get_writable(const JsMap *m, const JsString *key, bool *found);
 bool    js_map_delete(JsMap *m, const JsString *key);
 void    js_map_free(JsVm *vm, JsMap *m);
+void    js_map_clear(JsMap *m); /* empty, with the room it has: setting that many keys cannot fail */
+bool    js_map_grown(const JsMap *m); /* whether it has more room than its first few keys gave it */
 void    js_map_sort_keys(JsMap *m); /* enumeration order; no allocation, so safe anywhere */
 /* Adds ATTRS (JS_ATTR_*) to KEY's entry; false when KEY is not in M */
 bool    js_map_add_attrs(JsMap *m, const JsString *key, uint8_t attrs);

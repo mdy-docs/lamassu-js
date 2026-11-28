@@ -11,7 +11,7 @@
 #define ARG(i) ((i) < argc ? args[i] : js_undefined())
 
 static bool nthrow(JsContext *ctx, JsValue *r, const char *msg) {
-    *r = js_error_from_ascii(ctx, msg); /* Error object; string on OOM */
+    *r = js_error_from_ascii(ctx, msg); /* an Error: the one kept for a full heap at worst */
     return false;
 }
 
@@ -234,7 +234,7 @@ static bool set_entries(JsContext *ctx, JsValue tv, const JsValue *args, int arg
 static bool get_named(JsContext *ctx, JsValue o, const char *name, JsValue *out) {
     JsString *k = js_ascii_cell(ctx->vm, name);
     if (!k)
-        return (*out = js_oom_value(ctx->vm)), false;
+        return (*out = js_oom_error(ctx)), false;
     if (!js_get_property(ctx, o, js_value_from_cell(&k->gc), out))
         return (*out = js_take_error(ctx)), false;
     return true;
@@ -313,7 +313,7 @@ static bool set_record_keys(JsContext *ctx, SetRecord *rec, JsIterCursor *cur, J
         cur->i = 0;
         js_gc_unprotect(ctx->vm, &next);
         if (js_is_undefined(cur->src))
-            { *r = js_oom_value(ctx->vm); ok = false; }
+            { *r = js_oom_error(ctx); ok = false; }
     }
     js_gc_unprotect(ctx->vm, &it);
     return ok;

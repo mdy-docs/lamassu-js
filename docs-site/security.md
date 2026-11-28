@@ -275,6 +275,13 @@ better to plan around them than to be surprised:
   the values `Promise.all` gathers), and one of those can be refused while
   garbage is uncollected: the script sees `Error: out of memory`, and finds
   the room there if it tries again.
+- **Out of memory is always an Error**, `Error: out of memory`, even when the
+  heap has no room for one: each context keeps one made ahead. With the heap
+  still full and the script still holding the last one, the next failure
+  throws that same object again; it carries at most ten stack frames; and, as
+  in V8, an error holds what its frames name (a refused `push`'s array, the
+  closures on the stack) until its stack is read, so a script that holds it
+  holds what filled its heap.
 - **Room freed in small blocks is room for small blocks.** Blocks of up to 256
   bytes come from pages the engine takes from its allocator in chunks, and a
   chunk goes back only when every page in it is empty. A heap that was filled

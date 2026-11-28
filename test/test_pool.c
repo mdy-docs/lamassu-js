@@ -377,8 +377,7 @@ static void *watch_realloc(void *ud, void *ptr, size_t old_size, size_t new_size
 }
 
 /* Runs SRC as a module: RAN to its end, FAILED with an error, or THREW a string of its own (the
- * scripts here do that for a wrong result). Being out of memory throws an Error, or the VM's one
- * string for it where there is no memory for the Error either: that is FAILED too. */
+ * scripts here do that for a wrong result). Being out of memory throws an Error, always: FAILED. */
 enum { FAILED, RAN, THREW };
 
 static int run(JsContext *ctx, const char *src) {
@@ -400,15 +399,8 @@ static int run(JsContext *ctx, const char *src) {
     int how = FAILED;
     if (js_is_promise(p) && js_promise_state(p) == 1)
         how = RAN;
-    else if (js_is_promise(p) && js_is_string(js_promise_result(p))) {
-        static const char oom[] = "out of memory";
-        size_t n;
-        const uint16_t *units = js_string_units(js_promise_result(p), &n);
-        bool same = n == sizeof oom - 1;
-        for (size_t i = 0; same && i < n; i++)
-            same = units[i] == (uint16_t)oom[i];
-        how = same ? FAILED : THREW;
-    }
+    else if (js_is_promise(p) && js_is_string(js_promise_result(p)))
+        how = THREW;
     js_gc_unprotect(vm, &p);
     js_gc_unprotect(vm, &fn);
     return how;
