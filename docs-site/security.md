@@ -266,14 +266,22 @@ better to plan around them than to be surprised:
   large block may briefly hold the old block and the new one at once. A host
   needing a true RSS ceiling should enforce it in the `JsReallocFn` it
   supplies, which is the only place with the real numbers.
-- **Near the limit a large buffer can be refused early.** A buffer that grows
-  is refused at the limit without a collection (collections start only where
-  cells are made, which is what keeps a half-built object from being freed
-  under its builder). The collector paces itself by the room left, and a
-  refusal asks for a collection at the next such point, but a single buffer
-  wanting more than about half of the free room can still be refused while
-  garbage that would have made room is uncollected: the script sees
-  `Error: out of memory`, and finds the room there if it tries again.
+- **Near the limit a request deep in an operation can be refused early.**
+  Where a builtin first asks for memory (a string's buffer, an array's
+  elements, a table, a match's stack), a refusal is followed by a collection
+  and a second try, so a script that has dropped what filled its heap finds
+  the room at once. A few requests further into an operation are not such
+  points (a sort writing its result back, the properties `JSON.parse` sets,
+  the values `Promise.all` gathers), and one of those can be refused while
+  garbage is uncollected: the script sees `Error: out of memory`, and finds
+  the room there if it tries again.
+- **Room freed in small blocks is room for small blocks.** Blocks of up to 256
+  bytes come from pages the engine takes from its allocator in chunks, and a
+  chunk goes back only when every page in it is empty. A heap that was filled
+  with small objects and has dropped most of them can refuse a larger request
+  (an array's elements, a long string) with most of the limit unused, because
+  the free pages sit in chunks the survivors still pin. Nothing moves, so
+  collecting again does not help.
 - **A script working in the last of its heap collects every few allocations.**
   Each collection is charged to its fuel, so a budget stops it; a host that
   sets a heap limit and no fuel has no such stop, and should set both.

@@ -61,12 +61,15 @@ JsBigInt *js_bigint_from_limbs(JsContext *ctx, const uint32_t *m, uint32_t n, bo
     return bi_make(ctx, m, n, neg);
 }
 
+/* A scratch buffer of N limbs, zeroed. A GC safe point, as making the result is: the operands
+ * are the caller's to have rooted (every operation reads them after its result's cell is made),
+ * and a cell made before this is the operation's own to keep (divmod_signed). */
 static uint32_t *scratch(JsContext *ctx, uint64_t n) {
     if (n > BI_MAX_LIMBS + 2) {
         too_big(ctx);
         return NULL;
     }
-    uint32_t *p = js_realloc_raw(ctx->vm, NULL, 0, (size_t)(n ? n : 1) * sizeof *p);
+    uint32_t *p = js_realloc_safe(ctx->vm, NULL, 0, (size_t)(n ? n : 1) * sizeof *p);
     if (p)
         memset(p, 0, (size_t)(n ? n : 1) * sizeof *p);
     return p;
@@ -460,7 +463,19 @@ static bool str_ws(uint16_t c) {
            c == 0x3000 || c == 0xFEFF;
 }
 
+static JsBigInt *from_string(JsContext *ctx, const JsString *s, bool *bad);
+
+/* S is kept here: its digits are read after the scratch buffer is asked for, a GC safe point,
+ * and a caller has no reason to hold a string it is done with once this returns */
 JsBigInt *js_bigint_from_string(JsContext *ctx, const JsString *s, bool *bad) {
+    JsValue sv = js_value_from_cell((JsGcCell *)&s->gc);
+    js_gc_protect(ctx->vm, &sv);
+    JsBigInt *b = from_string(ctx, s, bad);
+    js_gc_unprotect(ctx->vm, &sv);
+    return b;
+}
+
+static JsBigInt *from_string(JsContext *ctx, const JsString *s, bool *bad) {
     const uint16_t *u = s->units;
     uint32_t n = s->length;
     while (n && str_ws(u[0])) {
@@ -524,8 +539,9 @@ JsString *js_bigint_to_string(JsContext *ctx, const JsBigInt *b, int radix) {
         chunk_digits++;
     }
     uint64_t max_digits = bit_length(b) + 2; /* radix 2 is the longest */
-    uint32_t *m = js_realloc_raw(vm, NULL, 0, (size_t)b->len * sizeof *m);
-    uint16_t *out = m ? js_realloc_raw(vm, NULL, 0, (size_t)(max_digits + chunk_digits + 1) * sizeof *out) : NULL;
+    /* GC safe points both, as making the string below is: B is rooted by the caller */
+    uint32_t *m = js_realloc_safe(vm, NULL, 0, (size_t)b->len * sizeof *m);
+    uint16_t *out = m ? js_realloc_safe(vm, NULL, 0, (size_t)(max_digits + chunk_digits + 1) * sizeof *out) : NULL;
     if (!out) {
         if (m)
             js_realloc_raw(vm, m, (size_t)b->len * sizeof *m, 0);
@@ -629,7 +645,12 @@ static JsBigInt *divmod_signed(JsContext *ctx, const JsBigInt *a, const JsBigInt
     JsBigInt *r = bi_alloc(ctx, want_rem ? b->len : a->len - b->len + 1);
     if (!r)
         return NULL;
-    if (!mag_divmod(ctx, want_rem ? NULL : r->d, want_rem ? r->d : NULL, a->d, a->len, b->d, b->len))
+    /* R is rooted nowhere yet, and the division's scratch buffers are GC safe points */
+    JsValue rv = js_value_from_cell(&r->gc);
+    js_gc_protect(ctx->vm, &rv);
+    bool ok = mag_divmod(ctx, want_rem ? NULL : r->d, want_rem ? r->d : NULL, a->d, a->len, b->d, b->len);
+    js_gc_unprotect(ctx->vm, &rv);
+    if (!ok)
         return NULL;
     r->len = r->cap;
     r->neg = want_rem ? a->neg : a->neg != b->neg;

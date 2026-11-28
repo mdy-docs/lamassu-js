@@ -336,6 +336,7 @@ void js_gc_free_cell(JsVm *vm, JsGcCell *c, bool remove_atoms) {
             JsReaction *rx = p->reactions;
             p->reactions = rx->next;
             js_realloc_raw(vm, rx, sizeof *rx, 0);
+            js_job_unreserve(vm);
         }
         size = sizeof(JsPromise);
         break;
@@ -596,6 +597,49 @@ JsGcCell *js_gc_new_cell(JsVm *vm, JsGcKind kind, size_t size) {
     if (!c)
         vm->gc_wanted = false; /* refused with nothing left to collect: no reason for another */
     return c;
+}
+
+/*
+ * The safe points that make no cell. A block that grows is not one (js_realloc_raw: its callers
+ * hold what they hold), and so a builtin whose first need is a block of the host's (an array's
+ * elements, a Map's tables, the text a string method builds, a match's stack) was refused at
+ * the limit with garbage standing: a script that caught an out-of-memory error and let go of
+ * everything got a second one from its next line, which a collection would have spared it.
+ * These name the places where such a block is asked for with everything rooted, as where a cell
+ * is made: the caller holds nothing a collection would free, and what it works on is whole.
+ *
+ * js_gc_safe_point is where the operation starts: gc_stress collects there, whether the
+ * operation then allocates or not, so that the tests stand on the rooting. js_gc_make_room is
+ * for the block the heap limit refused: it collects, and says whether there was a collection to
+ * wait for (not for a block the budget refused, as js_gc_new_cell: nor for one the host had no
+ * memory for, which gc_wanted does not record). js_gc_no_room is for the second refusal.
+ */
+void js_gc_safe_point(JsVm *vm) {
+    if (vm->gc_stress)
+        js_gc_collect(vm);
+}
+
+bool js_gc_make_room(JsVm *vm) {
+    if (!vm->gc_wanted || vm->gc_running || vm->gc_suspended || js_work_spent())
+        return false;
+    js_gc_collect(vm);
+    return true;
+}
+
+void js_gc_no_room(JsVm *vm) {
+    vm->gc_wanted = false; /* refused with nothing left to collect: no reason for another */
+}
+
+void *js_realloc_safe(JsVm *vm, void *ptr, size_t old_size, size_t new_size) {
+    if (new_size > old_size)
+        js_gc_safe_point(vm); /* gc_stress: the caller's rooting is tested at every one */
+    void *p = js_realloc_raw(vm, ptr, old_size, new_size);
+    if (!p && new_size > old_size && js_gc_make_room(vm)) {
+        p = js_realloc_raw(vm, ptr, old_size, new_size);
+        if (!p)
+            js_gc_no_room(vm);
+    }
+    return p;
 }
 
 static JsGcCell *adopt_cell(JsVm *vm, JsGcCell *c, JsGcKind kind, size_t size) {

@@ -411,7 +411,10 @@ JsString *js_regexp_repr(JsContext *ctx, JsObject *o) {
     JsVm *vm = ctx->vm;
     JsRegExp *re = (JsRegExp *)o;
     uint32_t n = 1 + re->source->length + 1 + re->flags->length;
-    uint16_t *buf = js_realloc_raw(vm, NULL, 0, (size_t)n * sizeof(uint16_t));
+    JsValue ov = js_value_from_cell(&o->gc); /* the buffer is a GC safe point, as making the string is */
+    js_gc_protect(vm, &ov);
+    uint16_t *buf = js_realloc_safe(vm, NULL, 0, (size_t)n * sizeof(uint16_t));
+    js_gc_unprotect(vm, &ov);
     if (!buf)
         return NULL;
     uint32_t at = 0;
@@ -481,8 +484,8 @@ static bool re_budget_throw(JsContext *ctx, JsValue *r) {
  * interrupt flag, and what the match spent is charged; a budget spent or an
  * interrupt is RE_RUN_BUDGET with that error pending.
  */
-static int re_run(JsContext *ctx, JsRegExp *re, const JsString *s, uint32_t start, bool anchored,
-                  int32_t *caps) {
+static int re_run_once(JsContext *ctx, JsRegExp *re, const JsString *s, uint32_t start,
+                       bool anchored, int32_t *caps) {
     Program *prog = &re->prog;
     const uint16_t *text = s->units;
     const uint16_t *text_end = text + s->length;
@@ -571,6 +574,27 @@ static int re_run(JsContext *ctx, JsRegExp *re, const JsString *s, uint32_t star
         }
     }
     return RE_RUN_MATCH;
+}
+
+/*
+ * A match is a GC safe point (js_gc_safe_point): the pattern and the subject are rooted by the
+ * caller, as is everything else it holds. What a match needs of the heap (its context, once for
+ * a pattern, and a backtrack stack that grows) the heap limit can refuse with garbage standing,
+ * so a match that stopped for that is run again after a collection: it changed nothing but its
+ * own context, which is dropped, and it has paid for the steps it took.
+ */
+static int re_run(JsContext *ctx, JsRegExp *re, const JsString *s, uint32_t start, bool anchored,
+                  int32_t *caps) {
+    js_gc_safe_point(ctx->vm);
+    int rc = re_run_once(ctx, re, s, start, anchored, caps);
+    if (rc == RE_RUN_BUDGET && re_budget_was_oom && js_is_undefined(ctx->pending_error) &&
+        js_gc_make_room(ctx->vm)) {
+        re_budget_was_oom = false;
+        rc = re_run_once(ctx, re, s, start, anchored, caps);
+        if (rc == RE_RUN_BUDGET && re_budget_was_oom)
+            js_gc_no_room(ctx->vm);
+    }
+    return rc;
 }
 
 /* The last successful match, for RegExp's legacy statics (as V8's RegExpBuiltinExec records it) */
@@ -975,8 +999,14 @@ static bool re_get_index(JsContext *ctx, JsValue o, double i, JsValue *out, JsVa
 
 /* O[name] = v, a refused write thrown (a module is strict code) */
 static bool re_put(JsContext *ctx, JsValue o, const char *name, JsValue v, JsValue *err) {
+    js_gc_protect(ctx->vm, &v); /* the key and the value are held across the write, a safe point */
     JsString *k = js_ascii_cell(ctx->vm, name);
-    if (k && js_set_property(ctx, o, js_value_from_cell(&k->gc), v))
+    JsValue kv = k ? js_value_from_cell(&k->gc) : js_undefined();
+    js_gc_protect(ctx->vm, &kv);
+    bool ok = k && js_set_property(ctx, o, kv, v);
+    js_gc_unprotect(ctx->vm, &kv);
+    js_gc_unprotect(ctx->vm, &v);
+    if (ok)
         return true;
     *err = js_take_error(ctx);
     return false;
@@ -1152,7 +1182,7 @@ static bool regexp_generic_string(JsContext *ctx, JsValue tv, JsValue *r) {
     if (ok) {
         const JsString *a = js_value_string(parts[0]), *b = js_value_string(parts[1]);
         size_t n = (size_t)a->length + b->length + 2;
-        uint16_t *buf = n <= JS_MAX_STRING_UNITS ? js_realloc_raw(vm, NULL, 0, n * sizeof(uint16_t)) : NULL;
+        uint16_t *buf = n <= JS_MAX_STRING_UNITS ? js_realloc_safe(vm, NULL, 0, n * sizeof(uint16_t)) : NULL;
         if (buf) {
             buf[0] = '/';
             memcpy(buf + 1, a->units, a->length * sizeof(uint16_t));
@@ -1306,7 +1336,7 @@ static bool re_do_match(JsContext *ctx, JsValue rxv, JsValue sv, JsValue *r) {
         while (ok && pos <= s->length &&
                (rc = re_match(ctx, re, s, pos, false, caps)) == RE_RUN_MATCH) {
             JsValue el = substr_or_undef(vm, s, caps[0], caps[1], &oom);
-            ok = !oom && js_array_append(vm, js_value_object(arrv), el);
+            ok = !oom && js_array_append_safe(vm, js_value_object(arrv), el);
             pos = caps[1] == caps[0] ? advance_index(s, (uint32_t)caps[1], uni)
                                      : (uint32_t)caps[1];
         }
@@ -1348,7 +1378,7 @@ static bool re_do_match(JsContext *ctx, JsValue rxv, JsValue sv, JsValue *r) {
                 break;
             } else {
                 ok = re_get_index(ctx, res, 0, &ms, r) && to_str(ctx, &ms, r);
-                if (ok && !js_array_append(vm, js_value_object(arrv), ms))
+                if (ok && !js_array_append_safe(vm, js_value_object(arrv), ms))
                     ok = re_oom(ctx, r);
                 if (ok && js_value_string(ms)->length == 0)
                     ok = bump_last_index(ctx, rxv, s, uni, r);
@@ -1650,6 +1680,7 @@ static bool ub_reserve(UBuf *b, uint32_t extra) {
         b->oom = b->too_long = true;
         return false;
     }
+    js_gc_safe_point(b->vm); /* as js_builtins.c's: what is added belongs to a rooted string */
     uint32_t need = b->len + extra;
     if (need <= b->cap)
         return true;
@@ -1658,8 +1689,8 @@ static bool ub_reserve(UBuf *b, uint32_t extra) {
         ncap *= 2;
     if (ncap > JS_MAX_STRING_UNITS) /* need fits, so the cap is enough */
         ncap = JS_MAX_STRING_UNITS;
-    uint16_t *nu = js_realloc_raw(b->vm, b->u, (size_t)b->cap * sizeof(uint16_t),
-                                  (size_t)ncap * sizeof(uint16_t));
+    uint16_t *nu = js_realloc_safe(b->vm, b->u, (size_t)b->cap * sizeof(uint16_t),
+                                   (size_t)ncap * sizeof(uint16_t));
     if (!nu) {
         b->oom = true;
         return false;
@@ -1928,8 +1959,9 @@ static bool replace_fast_fn(JsContext *ctx, JsValue rxv, JsValue sv, JsValue fn,
         while (pos <= s->length && (rc = re_match(ctx, re, s, pos, false, caps)) == RE_RUN_MATCH) {
             if (count == cap) {
                 size_t ncap = cap ? cap * 2 : 8;
-                int32_t *nl = js_realloc_raw(vm, cap ? list : NULL, cap * stride * sizeof(int32_t),
-                                             ncap * stride * sizeof(int32_t));
+                /* between two matches, each a safe point */
+                int32_t *nl = js_realloc_safe(vm, cap ? list : NULL, cap * stride * sizeof(int32_t),
+                                              ncap * stride * sizeof(int32_t));
                 if (!nl) {
                     oom = true;
                     break;
@@ -2253,7 +2285,7 @@ static bool split_fast(JsContext *ctx, JsValue rxv, JsValue sv, uint32_t lim, Js
         int rc = re_match(ctx, re, s, 0, true, caps);
         budget = rc == RE_RUN_BUDGET;
         if (rc == RE_RUN_NOMATCH)
-            ok = js_array_append(vm, js_value_object(arrv), sv);
+            ok = js_array_append_safe(vm, js_value_object(arrv), sv);
     } else {
         uint32_t p = 0, q = 0;
         while (ok && q < s->length) {
@@ -2269,12 +2301,12 @@ static bool split_fast(JsContext *ctx, JsValue rxv, JsValue sv, uint32_t lim, Js
             }
             uint32_t e = (uint32_t)caps[1];
             JsValue piece = substr_or_undef(vm, s, (int32_t)p, (int32_t)q, &oom);
-            ok = !oom && js_array_append(vm, js_value_object(arrv), piece);
+            ok = !oom && js_array_append_safe(vm, js_value_object(arrv), piece);
             if (ok && js_value_object(arrv)->elem_count == lim)
                 break;
             for (int g = 1; ok && g <= ng; g++) {
                 JsValue cap = substr_or_undef(vm, s, caps[g * 2], caps[g * 2 + 1], &oom);
-                ok = !oom && js_array_append(vm, js_value_object(arrv), cap);
+                ok = !oom && js_array_append_safe(vm, js_value_object(arrv), cap);
                 if (ok && js_value_object(arrv)->elem_count == lim)
                     break;
             }
@@ -2285,7 +2317,7 @@ static bool split_fast(JsContext *ctx, JsValue rxv, JsValue sv, uint32_t lim, Js
         }
         if (ok && !budget && js_value_object(arrv)->elem_count < lim) {
             JsValue tail = substr_or_undef(vm, s, (int32_t)p, (int32_t)s->length, &oom);
-            ok = !oom && js_array_append(vm, js_value_object(arrv), tail);
+            ok = !oom && js_array_append_safe(vm, js_value_object(arrv), tail);
         }
     }
 
@@ -2303,7 +2335,7 @@ static bool split_push(JsContext *ctx, JsValue arrv, const JsString *s, double a
                        uint32_t lim, bool *full, JsValue *err) {
     bool oom = false;
     JsValue piece = substr_or_undef(ctx->vm, s, (int32_t)a, (int32_t)b, &oom);
-    if (oom || !js_array_append(ctx->vm, js_value_object(arrv), piece))
+    if (oom || !js_array_append_safe(ctx->vm, js_value_object(arrv), piece))
         return re_oom(ctx, err);
     *full = js_value_object(arrv)->elem_count >= lim;
     return true;
@@ -2465,7 +2497,7 @@ static bool re_escape(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
         return false;
     }
     const JsString *s = js_value_string(v);
-    uint16_t *buf = js_realloc_raw(ctx->vm, NULL, 0, (size_t)s->length * 12 + 1);
+    uint16_t *buf = js_realloc_safe(ctx->vm, NULL, 0, (size_t)s->length * 12 + 1); /* the argument is rooted */
     if (!buf && s->length)
         return re_oom(ctx, r);
     size_t n = 0;

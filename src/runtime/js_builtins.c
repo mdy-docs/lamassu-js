@@ -97,7 +97,12 @@ static uint16_t to_uint16(double d) {
     return (uint16_t)m; /* m is now in [0, 65536) — safe */
 }
 
-/* ---- string builder (C-side scratch, no GC cells until finish) ---- */
+/* ---- string builder (C-side scratch, no GC cells until finish) ----
+ *
+ * Adding to one is a GC safe point (js_gc_safe_point), since its text is a block the heap limit
+ * can refuse with garbage standing: what a native holds across an addition is rooted (its
+ * arguments, what it keeps or protects). A string's units go in with sb_string or sb_part,
+ * which keep the string for the addition; sb_units is for units that are in no cell. */
 
 typedef struct {
     JsVm *vm;
@@ -122,6 +127,9 @@ static bool sb_reserve(StrBuf *sb, uint32_t extra) {
         return false;
     }
     uint32_t need = sb->len + extra;
+    if (need <= sb->cap && !sb->vm->gc_stress)
+        return true;
+    js_gc_safe_point(sb->vm);
     if (need <= sb->cap)
         return true;
     uint32_t ncap = sb->cap ? sb->cap * 2 : 32;
@@ -129,8 +137,8 @@ static bool sb_reserve(StrBuf *sb, uint32_t extra) {
         ncap *= 2;
     if (ncap > JS_MAX_STRING_UNITS) /* need fits, so the cap is enough */
         ncap = JS_MAX_STRING_UNITS;
-    uint16_t *nu = js_realloc_raw(sb->vm, sb->u, (size_t)sb->cap * sizeof(uint16_t),
-                                  (size_t)ncap * sizeof(uint16_t));
+    uint16_t *nu = js_realloc_safe(sb->vm, sb->u, (size_t)sb->cap * sizeof(uint16_t),
+                                   (size_t)ncap * sizeof(uint16_t));
     if (!nu) {
         sb->oom = true;
         return false;
@@ -150,6 +158,26 @@ static void sb_units(StrBuf *sb, const uint16_t *u, uint32_t n) {
         memcpy(sb->u + sb->len, u, (size_t)n * sizeof(uint16_t));
         sb->len += n;
     }
+}
+
+/* Units of a string cell (N of them from FROM), which is kept through the safe point: a string
+ * fresh from a conversion can be handed straight over. */
+static void sb_part(StrBuf *sb, const JsString *s, uint32_t from, uint32_t n) {
+    if (!n || sb->oom)
+        return;
+    if (n <= sb->cap - sb->len && !sb->vm->gc_stress) { /* room: no safe point */
+        memcpy(sb->u + sb->len, s->units + from, (size_t)n * sizeof(uint16_t));
+        sb->len += n;
+        return;
+    }
+    JsValue sv = js_value_from_cell((JsGcCell *)&s->gc);
+    js_gc_protect(sb->vm, &sv);
+    sb_units(sb, s->units + from, n);
+    js_gc_unprotect(sb->vm, &sv);
+}
+
+static void sb_string(StrBuf *sb, const JsString *s) {
+    sb_part(sb, s, 0, s->length);
 }
 
 static void sb_ascii(StrBuf *sb, const char *s) {
@@ -957,7 +985,7 @@ static bool sm_toWellFormed(JsContext *ctx, JsValue tv, const JsValue *args, int
     }
     StrBuf sb;
     sb_init(&sb, ctx->vm);
-    sb_units(&sb, s->units, i);
+    sb_part(&sb, s, 0, i);
     for (; i < s->length && !sb.oom; i++)
         sb_unit(&sb, lone_surrogate(s, i) ? 0xFFFD : s->units[i]);
     *r = sb_finish(&sb);
@@ -1022,7 +1050,7 @@ static bool create_html(JsContext *ctx, JsValue tv, JsValue *r, const char *tag,
         sb_unit(&sb, '"');
     }
     sb_unit(&sb, '>');
-    sb_units(&sb, s->units, s->length);
+    sb_string(&sb, s);
     sb_unit(&sb, '<');
     sb_unit(&sb, '/');
     for (const char *c = tag; *c; c++)
@@ -1072,8 +1100,11 @@ static bool sm_repeat(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
         return native_throw(ctx, r, JS_STRING_LENGTH_ERROR);
     StrBuf sb;
     sb_init(&sb, ctx->vm);
+    JsValue sv = js_value_from_cell(&s->gc); /* kept once for all of them: the growth is a safe point */
+    js_gc_protect(ctx->vm, &sv);
     for (uint32_t i = 0; i < n && !sb.oom; i++)
         sb_units(&sb, s->units, s->length);
+    js_gc_unprotect(ctx->vm, &sv);
     *r = sb_finish(&sb);
     return js_is_undefined(*r) ? sb_fail(ctx, &sb, r) : true;
 }
@@ -1113,11 +1144,11 @@ static bool sm_pad(JsContext *ctx, JsValue tv, const JsValue *args, int argc, Js
     StrBuf sb;
     sb_init(&sb, ctx->vm);
     if (!start)
-        sb_units(&sb, s->units, s->length);
+        sb_string(&sb, s);
     for (uint32_t i = 0; i < need && !sb.oom; i++)
         sb_unit(&sb, pu[i % pn]);
     if (start)
-        sb_units(&sb, s->units, s->length);
+        sb_string(&sb, s);
     *r = sb_finish(&sb);
     return js_is_undefined(*r) ? sb_fail(ctx, &sb, r) : true;
 }
@@ -1142,17 +1173,17 @@ static void append_replacement(StrBuf *sb, const JsString *rep, const JsString *
                 continue;
             }
             if (n == '&') {
-                sb_units(sb, s->units + pos, mlen);
+                sb_part(sb, s, pos, mlen);
                 i++;
                 continue;
             }
             if (n == '`') {
-                sb_units(sb, s->units, pos);
+                sb_part(sb, s, 0, pos);
                 i++;
                 continue;
             }
             if (n == '\'') {
-                sb_units(sb, s->units + pos + mlen, s->length - pos - mlen);
+                sb_part(sb, s, pos + mlen, s->length - pos - mlen);
                 i++;
                 continue;
             }
@@ -1223,7 +1254,7 @@ static bool sm_replace_impl(JsContext *ctx, JsValue tv, const JsValue *args, int
             break;
         }
         uint32_t at = (uint32_t)f;
-        sb_units(&sb, s->units + cursor, at - cursor);
+        sb_part(&sb, s, cursor, at - cursor);
         if (is_fn) {
             JsValue argv[3] = {patv, js_number(at), sv};
             JsValue res;
@@ -1240,7 +1271,7 @@ static bool sm_replace_impl(JsContext *ctx, JsValue tv, const JsValue *args, int
                 ok = false;
                 break;
             }
-            sb_units(&sb, rs->units, rs->length);
+            sb_string(&sb, rs);
         } else {
             append_replacement(&sb, js_value_string(repv), s, at, pat->length);
         }
@@ -1250,7 +1281,7 @@ static bool sm_replace_impl(JsContext *ctx, JsValue tv, const JsValue *args, int
             break;
     }
     if (ok) {
-        sb_units(&sb, s->units + cursor, s->length - cursor);
+        sb_part(&sb, s, cursor, s->length - cursor);
         *r = sb_finish(&sb);
         ok = !js_is_undefined(*r);
     } else {
@@ -1311,11 +1342,11 @@ static bool sm_split(JsContext *ctx, JsValue tv, const JsValue *args, int argc, 
         /* nothing more */
     } else if (!sep) {
         JsString *whole = js_string_cell_new(ctx->vm, s->units, s->length);
-        ok = whole && js_array_append(ctx->vm, out, js_value_from_cell(&whole->gc));
+        ok = whole && js_array_append_safe(ctx->vm, out, js_value_from_cell(&whole->gc));
     } else if (sep->length == 0) {
         for (uint32_t i = 0; i < s->length && ok && out->elem_count < lim; i++) {
             JsString *c = js_string_cell_new(ctx->vm, s->units + i, 1);
-            ok = c && js_array_append(ctx->vm, out, js_value_from_cell(&c->gc));
+            ok = c && js_array_append_safe(ctx->vm, out, js_value_from_cell(&c->gc));
         }
     } else {
         uint32_t pos = 0;
@@ -1327,7 +1358,7 @@ static bool sm_split(JsContext *ctx, JsValue tv, const JsValue *args, int argc, 
             }
             uint32_t end = f < 0 ? s->length : (uint32_t)f;
             JsString *piece = js_string_cell_new(ctx->vm, s->units + pos, end - pos);
-            if (!piece || !js_array_append(ctx->vm, out, js_value_from_cell(&piece->gc))) {
+            if (!piece || !js_array_append_safe(ctx->vm, out, js_value_from_cell(&piece->gc))) {
                 ok = false;
                 break;
             }
@@ -1349,14 +1380,14 @@ static bool sm_concat(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
         return false;
     StrBuf sb;
     sb_init(&sb, ctx->vm);
-    sb_units(&sb, s->units, s->length);
+    sb_string(&sb, s);
     for (int i = 0; i < argc && !sb.oom; i++) { /* V8 throws at the limit, before the next converts */
         JsString *a = js_op_to_string(ctx, args[i]); /* copied out before the next converts */
         if (!a) {
             sb_free(&sb);
             return oom(ctx, r);
         }
-        sb_units(&sb, a->units, a->length);
+        sb_string(&sb, a);
     }
     *r = sb_finish(&sb);
     return js_is_undefined(*r) ? sb_fail(ctx, &sb, r) : true;
@@ -1564,7 +1595,7 @@ static bool am_push(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
     if (!array_mut_ok(ctx, a, r, MUT_ADD))
         return false;
     for (int i = 0; i < argc; i++) {
-        if (!js_array_append(ctx->vm, a, args[i]))
+        if (!js_array_append_safe(ctx->vm, a, args[i]))
             return oom(ctx, r);
     }
     *r = js_number(a->elem_count);
@@ -1615,7 +1646,7 @@ static bool am_unshift(JsContext *ctx, JsValue tv, const JsValue *args, int argc
     uint32_t n = (uint32_t)argc, was = a->elem_count;
     WORK_AHEAD(((uint64_t)was + n) * WORK_ELEM_MOVE);
     for (int i = 0; i < argc; i++) {
-        if (!js_array_append(ctx->vm, a, js_undefined())) { /* grow */
+        if (!js_array_append_safe(ctx->vm, a, js_undefined())) { /* grow */
             a->elem_count = was; /* all of them or none */
             return oom(ctx, r);
         }
@@ -1755,8 +1786,9 @@ static bool join_enter(JsContext *ctx, JsObject *a, bool *cyclic) {
     *cyclic = false;
     if (ctx->join_len == ctx->join_cap) {
         uint32_t ncap = ctx->join_cap ? ctx->join_cap * 2 : 8;
-        JsObject **ns = js_realloc_raw(ctx->vm, ctx->join_stack, ctx->join_cap * sizeof *ns,
-                                       ncap * sizeof *ns);
+        /* a GC safe point, as making the joined string is: A is the caller's, rooted */
+        JsObject **ns = js_realloc_safe(ctx->vm, ctx->join_stack, ctx->join_cap * sizeof *ns,
+                                        ncap * sizeof *ns);
         if (!ns)
             return false;
         ctx->join_stack = ns;
@@ -1801,7 +1833,7 @@ static bool am_join(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
         }
         if (i) {
             if (sep)
-                sb_units(&sb, sep->units, sep->length);
+                sb_string(&sb, sep);
             else
                 sb_units(&sb, comma, 1);
         }
@@ -1813,7 +1845,7 @@ static bool am_join(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
             ok = false;
             break;
         }
-        sb_units(&sb, es->units, es->length);
+        sb_string(&sb, es);
     }
     ctx->join_len--;
     js_work((uint64_t)n * WORK_JOIN_ELEM);
@@ -1863,7 +1895,7 @@ static bool am_fill(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
     for (uint32_t i = start; i < end; i++) {
         if (i < a->elem_count)
             a->elems[i] = ARG(0);
-        else if (!js_array_set_index(ctx->vm, a, i, ARG(0)))
+        else if (!js_array_set_index_safe(ctx->vm, a, i, ARG(0)))
             return oom(ctx, r);
     }
     *r = tv;
@@ -1884,17 +1916,17 @@ static bool am_concat(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
         return oom(ctx, r);
     JsValue outv = js_value_from_cell(&out->gc);
     js_gc_protect(ctx->vm, &outv);
-    bool ok = a ? true : js_array_append(ctx->vm, out, tv);
+    bool ok = a ? true : js_array_append_safe(ctx->vm, out, tv);
     for (uint32_t i = 0; a && i < a->elem_count && ok; i++)
-        ok = js_array_append(ctx->vm, out, a->elems[i]);
+        ok = js_array_append_safe(ctx->vm, out, a->elems[i]);
     for (int i = 0; i < argc && ok; i++) {
         JsValue v = args[i];
         if (js_is_object(v) && js_value_object(v)->obj_kind == JS_OBJ_ARRAY) {
             JsObject *o = js_value_object(v);
             for (uint32_t k = 0; k < o->elem_count && ok; k++)
-                ok = js_array_append(ctx->vm, out, o->elems[k]);
+                ok = js_array_append_safe(ctx->vm, out, o->elems[k]);
         } else {
-            ok = js_array_append(ctx->vm, out, v);
+            ok = js_array_append_safe(ctx->vm, out, v);
         }
     }
     js_gc_unprotect(ctx->vm, &outv);
@@ -1961,7 +1993,7 @@ static bool array_iterate(JsContext *ctx, JsValue tv, const JsValue *args, int a
     for (uint32_t i = 0; i < len && ok; i++) {
         if (i >= a->elem_count && kind != IT_FIND && kind != IT_FINDINDEX) {
             if (kind == IT_MAP)
-                ok = js_array_append(ctx->vm, out, js_undefined());
+                ok = js_array_append_safe(ctx->vm, out, js_undefined());
             continue;
         }
         JsValue elem = i < a->elem_count ? a->elems[i] : js_undefined();
@@ -1974,11 +2006,11 @@ static bool array_iterate(JsContext *ctx, JsValue tv, const JsValue *args, int a
         }
         switch (kind) {
         case IT_MAP:
-            ok = js_array_append(ctx->vm, out, cbres);
+            ok = js_array_append_safe(ctx->vm, out, cbres);
             break;
         case IT_FILTER:
             if (js_to_boolean(cbres))
-                ok = js_array_append(ctx->vm, out, elem);
+                ok = js_array_append_safe(ctx->vm, out, elem);
             break;
         case IT_FOREACH:
             break;
@@ -2723,7 +2755,8 @@ static bool am_sort(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
  * down. The levels are an explicit stack, so nesting costs heap and not C stack; V8 recurses, and
  * an array that holds itself overflows its stack: past FLAT_MAX_NEST levels (as deep as calls
  * go here, JS_MAX_FRAMES) that is V8's RangeError. Nothing here runs a script, so SRC and the
- * arrays in it stay as the caller roots them. False with the error in *r. */
+ * arrays in it stay as the caller roots them, as it roots OUT: the appends are GC safe points
+ * (js_array_append_safe). False with the error in *r. */
 #define FLAT_MAX_NEST 2000u
 
 typedef struct {
@@ -2746,7 +2779,7 @@ static bool flat_into(JsContext *ctx, JsObject *out, JsObject *src, double depth
         }
         JsValue el = cur->elems[st[sp].idx++];
         if (!(depth - sp > 0 && is_array(el))) {
-            if (!js_array_append(ctx->vm, out, el)) {
+            if (!js_array_append_safe(ctx->vm, out, el)) {
                 ok = oom(ctx, r);
                 break;
             }
@@ -2757,8 +2790,9 @@ static bool flat_into(JsContext *ctx, JsObject *out, JsObject *src, double depth
             break;
         }
         if (sp + 1 == cap) {
-            FlatLevel *grown = js_realloc_raw(ctx->vm, st == fixed ? NULL : st, st == fixed ? 0 : cap * sizeof *st,
-                                              (size_t)cap * 2 * sizeof *st);
+            /* a GC safe point, as the appends are: EL and the levels are in SRC, and OUT is rooted */
+            FlatLevel *grown = js_realloc_safe(ctx->vm, st == fixed ? NULL : st, st == fixed ? 0 : cap * sizeof *st,
+                                               (size_t)cap * 2 * sizeof *st);
             if (!grown) {
                 ok = oom(ctx, r);
                 break;
@@ -2906,10 +2940,12 @@ static bool am_flatMap(JsContext *ctx, JsValue tv, const JsValue *args, int argc
         }
         if (js_is_object(res) && js_value_object(res)->obj_kind == JS_OBJ_ARRAY) {
             JsObject *m = js_value_object(res);
+            js_gc_protect(ctx->vm, &res); /* the appends are GC safe points, and it is nobody else's */
             for (uint32_t j = 0; j < m->elem_count && ok; j++)
-                ok = js_array_append(ctx->vm, out, m->elems[j]);
+                ok = js_array_append_safe(ctx->vm, out, m->elems[j]);
+            js_gc_unprotect(ctx->vm, &res);
         } else {
-            ok = js_array_append(ctx->vm, out, res);
+            ok = js_array_append_safe(ctx->vm, out, res);
         }
     }
     js_gc_unprotect(ctx->vm, &outv);
@@ -2951,7 +2987,7 @@ static bool arr_put(JsContext *ctx, JsObject *a, uint32_t i, JsValue v, JsValue 
     if (i >= a->elem_count) {
         if (a->obj_flags & JS_OBJ_NO_ADD)
             return native_throw_fmt(ctx, r, "TypeError: Cannot add property %v, object is not extensible", js_number(i));
-        return js_array_set_index(ctx->vm, a, i, v) ? true : oom(ctx, r);
+        return js_array_set_index_safe(ctx->vm, a, i, v) ? true : oom(ctx, r); /* a GC safe point */
     }
     if (a->obj_flags & JS_OBJ_FROZEN)
         return native_throw_fmt(ctx, r, "TypeError: Cannot assign to read only property '%v' of object '[object Array]'",
@@ -3326,7 +3362,7 @@ static bool gen_out_put(Gen *g, double n, JsValue v) {
             js_gc_unprotect(g->ctx->vm, &v);
             return native_throw(g->ctx, g->r, GEN_BAD_LENGTH);
         }
-        ok = js_array_set_index(g->ctx->vm, out, (uint32_t)n, v);
+        ok = js_array_set_index_safe(g->ctx->vm, out, (uint32_t)n, v);
     }
     js_gc_unprotect(g->ctx->vm, &v);
     return ok || gen_fail(g);
@@ -3594,7 +3630,7 @@ static bool gen_join(Gen *g, const JsValue *args, int argc) {
                 break;
             if (k > 0) {
                 if (sep)
-                    sb_units(&sb, sep->units, sep->length);
+                    sb_string(&sb, sep);
                 else
                     sb_units(&sb, comma, 1);
             }
@@ -3606,7 +3642,7 @@ static bool gen_join(Gen *g, const JsValue *args, int argc) {
                     ok = gen_fail(g);
                     break;
                 }
-                sb_units(&sb, es->units, es->length);
+                sb_string(&sb, es);
             }
             if (sb.oom) {
                 ok = sb.too_long ? native_throw(ctx, g->r, JS_STRING_LENGTH_ERROR) : gen_fail(g);
@@ -3789,7 +3825,7 @@ static bool gen_sort(Gen *g, const JsValue *args, int argc) {
             return false;
         if (!to_sorted && js_is_undefined(g->v))
             undefs++;
-        else if (!js_array_append(g->ctx->vm, work, g->v))
+        else if (!js_array_append_safe(g->ctx->vm, work, g->v))
             return gen_fail(g);
     }
     /* sorted into a new array, the undefined ones last: toSorted's result */
@@ -3860,8 +3896,9 @@ static bool gen_flat_made(Gen *g, JsObject *src, double depth, double *n) {
             break;
         }
         if (sp + 1 == cap) {
-            FlatMadeLevel *grown = js_realloc_raw(vm, st == fixed ? NULL : st, st == fixed ? 0 : cap * sizeof *st,
-                                                  (size_t)cap * 2 * sizeof *st);
+            /* a GC safe point: EL was read from CUR just now, and the levels are kept in g->acc */
+            FlatMadeLevel *grown = js_realloc_safe(vm, st == fixed ? NULL : st, st == fixed ? 0 : cap * sizeof *st,
+                                                   (size_t)cap * 2 * sizeof *st);
             if (!grown) {
                 ok = gen_fail(g);
                 break;
@@ -3874,9 +3911,7 @@ static bool gen_flat_made(Gen *g, JsObject *src, double depth, double *n) {
         st[++sp].arr = js_value_object(el); /* before the append, which may collect */
         st[sp].idx = 0;
         st[sp].len = st[sp].arr->elem_count;
-        js_gc_protect(vm, &el);
-        bool kept = js_array_append(vm, js_value_object(g->acc), el);
-        js_gc_unprotect(vm, &el);
+        bool kept = js_array_append_safe(vm, js_value_object(g->acc), el);
         if (!kept) {
             ok = gen_fail(g);
             break;
@@ -3957,7 +3992,7 @@ static bool gen_flat(Gen *g, const JsValue *args, int argc) {
         if (depth > 0 && is_array(g->v)) {
             if (!flat_into(g->ctx, out, js_value_object(g->v), mapped ? 0 : depth - 1, g->r))
                 return false;
-        } else if (!js_array_append(g->ctx->vm, out, g->v)) {
+        } else if (!js_array_append_safe(g->ctx->vm, out, g->v)) {
             return gen_fail(g);
         }
     }
@@ -4079,7 +4114,7 @@ static bool gen_copy(Gen *g, const JsValue *args, int argc) {
             if (!gen_elem(g, from, &g->v))
                 return false;
         }
-        if (!js_array_append(g->ctx->vm, out, g->v))
+        if (!js_array_append_safe(g->ctx->vm, out, g->v))
             return gen_fail(g);
     }
     *g->r = g->out;
@@ -4101,7 +4136,7 @@ static bool gen_list(Gen *g, const JsValue *args, int argc) {
     for (double k = 0; k < len; k++) {
         if (!gen_step(g) || !gen_elem(g, k, &g->v))
             return false;
-        if (!js_array_append(g->ctx->vm, js_value_object(g->out), g->v))
+        if (!js_array_append_safe(g->ctx->vm, js_value_object(g->out), g->v))
             return gen_fail(g);
     }
     *g->r = g->out;
@@ -4142,7 +4177,9 @@ static bool fm_call(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
 /* Calls fn with `this` = self and the arguments `pre` then `post`, gathered in one buffer. The
  * buffer is no GC root of its own and the owners the values came from (the bound array, the list
  * given to apply) may let go of them while the callee runs: a function callee has them in its
- * frame's slots, and a native one in its activation, which the collector marks. */
+ * frame's slots, and a native one in its activation, which the collector marks. Making the
+ * buffer is a GC safe point (js_realloc_safe), before anything is read into it: FN, SELF and
+ * the owners of PRE and POST are the caller's, rooted. */
 static bool call_joined(JsContext *ctx, JsValue fn, JsValue self, const JsValue *pre, uint32_t npre,
                         const JsValue *post, uint32_t npost, JsValue *r) {
     size_t n = (size_t)npre + npost;
@@ -4150,7 +4187,7 @@ static bool call_joined(JsContext *ctx, JsValue fn, JsValue self, const JsValue 
         return native_throw(ctx, r, "RangeError: too many function arguments");
     if (!n)
         return js_call(ctx, fn, self, NULL, 0, r);
-    JsValue *buf = js_realloc_raw(ctx->vm, NULL, 0, n * sizeof *buf);
+    JsValue *buf = js_realloc_safe(ctx->vm, NULL, 0, n * sizeof *buf);
     if (!buf) {
         *r = js_oom_value(ctx->vm);
         return false;
@@ -4727,7 +4764,7 @@ static bool math_hypot(JsContext *ctx, JsValue tv, const JsValue *args, int argc
     double stackv[8];
     double *vals = stackv;
     if (argc > 8) {
-        vals = js_realloc_raw(ctx->vm, NULL, 0, (size_t)argc * sizeof(double));
+        vals = js_realloc_safe(ctx->vm, NULL, 0, (size_t)argc * sizeof(double)); /* the arguments are rooted */
         if (!vals)
             return oom(ctx, r);
     }
@@ -4901,25 +4938,25 @@ static JsString *json_ctor_name(JsContext *ctx, JsValue o) {
 /* "property 'k'" or "index 3": how the message names the key an object was reached by */
 static void json_key_phrase(JsContext *ctx, StrBuf *m, JsValue key) {
     if (js_is_number(key)) {
-        JsString *k = js_number_to_string(ctx->vm, js_get_number(key));
         sb_ascii(m, "index ");
+        JsString *k = js_number_to_string(ctx->vm, js_get_number(key)); /* made, then handed over */
         if (k)
-            sb_units(m, k->units, k->length);
+            sb_string(m, k);
         else
             m->oom = true;
     } else {
         JsString *k = js_value_string(key);
         sb_ascii(m, "property '");
-        sb_units(m, k->units, k->length);
+        sb_string(m, k);
         sb_unit(m, '\'');
     }
 }
 
 static void json_ctor_phrase(JsContext *ctx, StrBuf *m, JsValue o) {
-    JsString *n = json_ctor_name(ctx, o);
     sb_ascii(m, "object with constructor '");
+    JsString *n = json_ctor_name(ctx, o); /* made, then handed over */
     if (n)
-        sb_units(m, n->units, n->length);
+        sb_string(m, n);
     else
         m->oom = true;
     sb_unit(m, '\'');
@@ -4974,7 +5011,19 @@ static bool json_enter(JsonS *s, JsValue o, JsValue key) {
     if (s->depth >= JSON_MAX_DEPTH)
         return json_fail_pending(s->ctx, js_error_fmt(s->ctx, "RangeError: Maximum call stack size exceeded"));
     s->depth++;
-    return js_array_append(s->ctx->vm, st, o) && js_array_append(s->ctx->vm, st, key);
+    JsVm *vm = s->ctx->vm;
+    if (st->elem_cap - st->elem_count >= 2 && !vm->gc_stress) { /* room: no safe point */
+        st->elems[st->elem_count++] = o;
+        st->elems[st->elem_count++] = key;
+        return true;
+    }
+    /* safe points: the value and its key are kept here across the two */
+    js_gc_protect(vm, &o);
+    js_gc_protect(vm, &key);
+    bool ok = js_array_append_safe(vm, st, o) && js_array_append_safe(vm, st, key);
+    js_gc_unprotect(vm, &key);
+    js_gc_unprotect(vm, &o);
+    return ok;
 }
 
 static void json_leave(JsonS *s) {
@@ -5042,7 +5091,9 @@ static bool json_object(JsonS *s, JsValue ov, JsValue key) {
                 JsMapEntry *e = &o->props.entries[i];
                 if (!e->key || e->key == JS_MAP_TOMBSTONE || js_prop_hidden_at(o, i))
                     continue;
-                if (!js_array_append(ctx->vm, ka, js_value_from_cell(&e->key->gc))) {
+                /* a safe point: OV is on the stack of open values since json_enter, and a
+                 * collection leaves its table as it is */
+                if (!js_array_append_safe(ctx->vm, ka, js_value_from_cell(&e->key->gc))) {
                     s->sb.oom = true;
                     return false;
                 }
@@ -5052,9 +5103,10 @@ static bool json_object(JsonS *s, JsValue ov, JsValue key) {
     }
     sb_unit(&s->sb, '{');
     bool first = true, ok = true;
+    JsValue v = js_undefined(); /* what a getter made is nowhere else while its key is written */
+    js_gc_protect(ctx->vm, &v);
     for (uint32_t i = from; i < to && ok; i++) {
         JsValue k = ka->elems[i];
-        JsValue v;
         bool found = false;
         if (o) { /* an own data property is what [[Get]] reads; else (deleted meanwhile) the chain */
             JsValue raw = js_map_get(&o->props, js_value_string(k), &found);
@@ -5093,6 +5145,7 @@ static bool json_object(JsonS *s, JsValue ov, JsValue key) {
         }
         first = false;
     }
+    js_gc_unprotect(ctx->vm, &v);
     if (js_is_undefined(s->plist))
         ka->elem_count = from; /* this object's snapshot is done */
     if (!ok)
@@ -5187,7 +5240,7 @@ static bool json_prop(JsonS *s, JsValue holder, JsValue key, JsValue value, bool
             } else {
                 JsString *str = js_number_to_string(ctx->vm, d);
                 if (str)
-                    sb_units(&s->sb, str->units, str->length);
+                    sb_string(&s->sb, str);
                 else
                     s->sb.oom = true;
             }
@@ -5198,7 +5251,7 @@ static bool json_prop(JsonS *s, JsValue holder, JsValue key, JsValue value, bool
             JsValue rk = js_atom(ctx->vm, kr, 7), raw = js_undefined();
             ok = js_is_string(rk) && js_get_property(ctx, v, rk, &raw);
             if (ok && js_is_string(raw))
-                sb_units(&s->sb, js_value_string(raw)->units, js_value_string(raw)->length);
+                sb_string(&s->sb, js_value_string(raw));
         } else if (js_is_object(v) && js_value_object(v)->obj_kind == JS_OBJ_ARRAY) {
             ok = json_array(s, v, key);
         } else if (js_is_object(v) || js_is_promise(v)) {
@@ -5678,8 +5731,8 @@ static bool json_value_body(JsonP *p, JsValue *out, JsValue *snap) {
                     break;
                 }
                 js_gc_protect(p->ctx->vm, &kid);
-                bool app = js_array_append(p->ctx->vm, a, el) &&
-                           (!snap || js_array_append(p->ctx->vm, js_value_object(kids), kid));
+                bool app = js_array_append_safe(p->ctx->vm, a, el) &&
+                           (!snap || js_array_append_safe(p->ctx->vm, js_value_object(kids), kid));
                 js_gc_unprotect(p->ctx->vm, &kid);
                 if (!app) {
                     okc = json_oom(p);
@@ -6071,10 +6124,10 @@ static bool string_keys(JsContext *ctx, JsString *str, JsValue *r, int mode) {
                 pair->elems[0] = k;
                 pair->elems[1] = c;
                 pair->elem_count = 2;
-                ok = js_array_append(ctx->vm, out, js_value_from_cell(&pair->gc));
+                ok = js_array_append_safe(ctx->vm, out, js_value_from_cell(&pair->gc));
             }
         } else if (ok) {
-            ok = js_array_append(ctx->vm, out, mode == 0 ? k : c);
+            ok = js_array_append_safe(ctx->vm, out, mode == 0 ? k : c);
         }
         js_gc_unprotect(ctx->vm, &k);
     }
@@ -6131,7 +6184,7 @@ static bool obj_keys_impl(JsContext *ctx, JsValue tv, const JsValue *args, int a
                     entry = pairv;
                 }
                 if (ok)
-                    ok = js_array_append(ctx->vm, out, entry);
+                    ok = js_array_append_safe(ctx->vm, out, entry);
             }
         }
         /* Named properties, after an array's elements (index keys first, then insertion order). */
@@ -6167,7 +6220,7 @@ static bool obj_keys_impl(JsContext *ctx, JsValue tv, const JsValue *args, int a
                     pair->elem_count = 2;
                     entry = js_value_from_cell(&pair->gc);
                 }
-                ok = js_array_append(ctx->vm, out, entry);
+                ok = js_array_append_safe(ctx->vm, out, entry);
             }
         }
     }
@@ -6191,14 +6244,14 @@ static bool obj_entries(JsContext *ctx, JsValue tv, const JsValue *a, int c, JsV
 /* Appends the key named by the ASCII string A to OUT (rooted). False on OOM. */
 static bool append_ascii_key(JsContext *ctx, JsObject *out, const char *a) {
     JsString *k = js_ascii_cell(ctx->vm, a);
-    return k && js_array_append(ctx->vm, out, js_value_from_cell(&k->gc));
+    return k && js_array_append_safe(ctx->vm, out, js_value_from_cell(&k->gc));
 }
 
 /* Appends the indices 0..N-1 to OUT (rooted) as strings. False on OOM. */
 static bool append_index_keys(JsContext *ctx, JsObject *out, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
         JsString *k = js_number_to_string(ctx->vm, i);
-        if (!k || !js_array_append(ctx->vm, out, js_value_from_cell(&k->gc)))
+        if (!k || !js_array_append_safe(ctx->vm, out, js_value_from_cell(&k->gc)))
             return false;
     }
     return true;
@@ -6213,7 +6266,7 @@ static bool is_index_below(const JsString *s, uint32_t len);
  * ascending, then insertion order), to OUT: all of them, or for a function (FN_PART, FN_INDICES
  * or FN_NAMED) its integer keys, which come before the "length", "name" and "prototype" it has
  * by nature, or the others, without the "name" (SKIP_NAME) and "length" (SKIP_LENGTH) listed
- * already. O and OUT are rooted. False on OOM. */
+ * already. O and OUT are rooted: each append is a GC safe point. False on OOM. */
 enum { FN_ALL_KEYS, FN_INDICES, FN_NAMED };
 static bool append_map_keys_of(JsContext *ctx, JsObject *out, JsObject *o, int fn_part,
                                bool skip_name, bool skip_length) {
@@ -6227,7 +6280,7 @@ static bool append_map_keys_of(JsContext *ctx, JsObject *out, JsObject *o, int f
         if ((skip_name && str_is_ascii(js_value_from_cell(&e->key->gc), "name")) ||
             (skip_length && str_is_ascii(js_value_from_cell(&e->key->gc), "length")))
             continue;
-        if (!js_array_append(ctx->vm, out, js_value_from_cell(&e->key->gc)))
+        if (!js_array_append_safe(ctx->vm, out, js_value_from_cell(&e->key->gc)))
             return false;
     }
     return true;
@@ -6320,7 +6373,7 @@ static bool assign_source_keys(JsContext *ctx, JsValue src, JsValue *out) {
             for (uint32_t i = 0; ok && i < o->props.capacity; i++) {
                 JsString *k = o->props.entries[i].key;
                 if (k && k != JS_MAP_TOMBSTONE && !js_prop_hidden_at(o, i))
-                    ok = js_array_append(ctx->vm, keys, js_value_from_cell(&k->gc));
+                    ok = js_array_append_safe(ctx->vm, keys, js_value_from_cell(&k->gc));
             }
         }
     }
@@ -6508,8 +6561,8 @@ static bool obj_fromEntries(JsContext *ctx, JsValue tv, const JsValue *args, int
             thrown = true;
             break;
         }
-        JsString *iks = ks ? js_intern_cell(vm, ks) : NULL;
-        ok = iks && js_map_set(vm, &js_value_object(outv)->props, iks, val);
+        JsString *iks = ks ? js_intern_cell_safe(vm, ks) : NULL;
+        ok = iks && js_map_set_safe(vm, &js_value_object(outv)->props, iks, val);
     }
     if (thrown) {
         /* an abrupt completion closes the iterator (unless it was its own next that threw) */
@@ -6746,7 +6799,7 @@ static bool group_add_prop(JsContext *ctx, JsValue groups, JsValue key, JsValue 
         if (!js_map_set(vm, &o->props, ik, arr))
             return false;
     }
-    return js_array_append(vm, js_value_object(arr), value);
+    return js_array_append_safe(vm, js_value_object(arr), value); /* VALUE and the groups are the caller's, rooted */
 }
 
 /* Object.groupBy(items, callback): a prototype-less object of arrays, one per key */
@@ -6938,7 +6991,7 @@ JsObject *js_iterable_to_array(JsContext *ctx, JsValue v, JsValue *err) {
         if (rc < 0) {
             *err = item;
             ok = false;
-        } else if (!js_array_append(vm, a, item)) {
+        } else if (!js_array_append_safe(vm, a, item)) {
             *err = js_oom_value(vm);
             ok = false;
         }
@@ -7628,7 +7681,7 @@ static bool arr_from(JsContext *ctx, JsValue tv, const JsValue *args, int argc, 
             }
         }
         if (!made) {
-            ok = js_array_append(vm, js_value_object(outv), item);
+            ok = js_array_append_safe(vm, js_value_object(outv), item);
             continue;
         }
         if (!js_native_charge(ctx) || !create_data_property(ctx, outv, js_number(k), item)) {
@@ -7889,7 +7942,7 @@ static bool uri_decode(JsContext *ctx, const JsValue *args, int argc, JsValue *r
             goto malformed;
         if (b < 0x80) {
             if (!component && uri_in((uint16_t)b, URI_RESERVED))
-                sb_units(&sb, s->units + i, 3);
+                sb_part(&sb, s, i, 3);
             else
                 sb_unit(&sb, (uint16_t)b);
             i += 2;
@@ -8105,14 +8158,14 @@ static bool str_raw(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
             ok = false;
             break;
         }
-        sb_units(&sb, ps->units, ps->length);
+        sb_string(&sb, ps);
         if (i + 1 < len && i + 1 < argc) {
             JsString *sub = js_op_to_string(ctx, args[(int)i + 1]);
             if (!sub) {
                 ok = false;
                 break;
             }
-            sb_units(&sb, sub->units, sub->length);
+            sb_string(&sb, sub);
         }
     }
     js_gc_unprotect(vm, &piece);

@@ -117,6 +117,7 @@ static JsValue loader(void *ud, JsContext *ctx, const uint16_t *spec, size_t spe
     name[n] = 0;
     int idx = mod_find(name);
     JsValue p = js_promise_new(ctx);
+    js_gc_protect(vm, &p); /* the strings made below are GC safe points */
     if (idx < 0) {
         static const uint16_t msg[] = {'m', 'o', 'd', 'u', 'l', 'e', ' ',
                                        'n', 'o', 't', ' ', 'f', 'o', 'u', 'n', 'd'};
@@ -124,6 +125,7 @@ static JsValue loader(void *ud, JsContext *ctx, const uint16_t *spec, size_t spe
         js_gc_protect(vm, &reason);
         js_reject(ctx, p, reason);
         js_gc_unprotect(vm, &reason);
+        js_gc_unprotect(vm, &p);
         return p;
     }
     g_mods.loads[idx]++;
@@ -133,12 +135,14 @@ static JsValue loader(void *ud, JsContext *ctx, const uint16_t *spec, size_t spe
         g_pending.promises[i] = p;
         g_pending.table_idx[i] = idx;
         js_gc_protect(vm, &g_pending.promises[i]);
+        js_gc_unprotect(vm, &p);
         return p;
     }
     JsValue src = js_atom(vm, g_mods.sources[idx], g_mods.source_lens[idx]);
     js_gc_protect(vm, &src);
     js_resolve(ctx, p, src);
     js_gc_unprotect(vm, &src);
+    js_gc_unprotect(vm, &p);
     return p;
 }
 

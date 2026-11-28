@@ -545,7 +545,14 @@ JsString *js_error_repr(JsContext *ctx, JsValue ov) {
             js_set_error(ctx, js_error_from_ascii(ctx, JS_STRING_LENGTH_ERROR));
             goto done;
         }
-        uint16_t *buf = js_realloc_raw(vm, NULL, 0, total * sizeof(uint16_t));
+        /* a GC safe point, as making the string is: the two parts are kept across it */
+        JsValue msv = js_value_from_cell(&msg->gc);
+        nsv = js_value_from_cell(&name->gc);
+        js_gc_protect(vm, &nsv);
+        js_gc_protect(vm, &msv);
+        uint16_t *buf = js_realloc_safe(vm, NULL, 0, total * sizeof(uint16_t));
+        js_gc_unprotect(vm, &msv);
+        js_gc_unprotect(vm, &nsv);
         if (!buf)
             goto done;
         size_t n = 0;
@@ -605,7 +612,8 @@ bool js_error_capture(JsContext *ctx, JsObject *o, JsValue skip) {
         return true;
     uint32_t cap = limit < 256 ? limit : 256;
     for (;;) {
-        JsErrorFrame *buf = js_realloc_raw(ctx->vm, NULL, 0, (size_t)cap * sizeof *buf);
+        /* a GC safe point, before any frame is read into it: E is the caller's, rooted */
+        JsErrorFrame *buf = js_realloc_safe(ctx->vm, NULL, 0, (size_t)cap * sizeof *buf);
         if (!buf)
             return false;
         uint32_t n = js_capture_frames(ctx, buf, cap, skip);
@@ -1080,7 +1088,9 @@ static bool script_hash(JsContext *ctx, JsValue src, JsValue *r) {
     }
     const JsString *s = js_value_string(src);
     size_t cap = (size_t)s->length * 3 + 1, n = 0;
-    uint8_t *u8 = js_realloc_raw(ctx->vm, NULL, 0, cap);
+    js_gc_protect(ctx->vm, &src); /* the buffer is a GC safe point, as making the result is */
+    uint8_t *u8 = js_realloc_safe(ctx->vm, NULL, 0, cap);
+    js_gc_unprotect(ctx->vm, &src);
     if (!u8)
         return nthrow(ctx, r, "out of memory");
     for (uint32_t i = 0; i < s->length; i++) {
@@ -1366,17 +1376,21 @@ bool js_error_stack_accessor(JsContext *ctx, bool set, JsValue recv, JsValue arg
     }
     uint32_t n = e->stack_state == JS_STACK_FRAMES ? e->frame_count : 0;
     JsErrorFrame *frames = NULL;
+    JsValue rec = js_value_from_cell(&e->obj.gc);
+    js_gc_protect(vm, &h);
+    js_gc_protect(vm, &rec);
     if (n) {
-        frames = js_realloc_raw(vm, NULL, 0, (size_t)n * sizeof *frames);
-        if (!frames)
+        /* a GC safe point, as making the text is */
+        frames = js_realloc_safe(vm, NULL, 0, (size_t)n * sizeof *frames);
+        if (!frames) {
+            js_gc_unprotect(vm, &rec);
+            js_gc_unprotect(vm, &h);
             return nthrow(ctx, out, "out of memory");
+        }
         memcpy(frames, e->frames, (size_t)n * sizeof *frames);
     }
     JsFrameRoot root = {frames, n, ctx->frame_roots};
     ctx->frame_roots = &root;
-    JsValue rec = js_value_from_cell(&e->obj.gc);
-    js_gc_protect(vm, &h);
-    js_gc_protect(vm, &rec);
     /* Error.prepareStackTrace, when it is a function, makes the value instead, as in V8 and
      * Node: what it returns is `stack`; what it throws is what this read throws, and the next
      * read tries again. A read from inside it formats as if there were none. */

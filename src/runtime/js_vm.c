@@ -60,7 +60,10 @@ static void *realloc_impl(JsVm *vm, void *ptr, size_t old_size, size_t new_size,
      * safe points are the ones the rooting contract names, where cells are
      * made: js_gc_new_cell collects and tries again when it is refused, and
      * the collector paces itself by the limit (js_gc_collect) so that garbage
-     * does not stand in a block's way for long.
+     * does not stand in a block's way for long. A block asked for where
+     * everything is rooted says so itself (js_realloc_safe and the other
+     * named safe points of js_gc.c), and gets the same collection and second
+     * try, with gc_stress collecting there as it does where a cell is made.
      *
      * The check applies while the collector is running as well. It used to be
      * skipped there, which is how the accounted total could exceed the limit:

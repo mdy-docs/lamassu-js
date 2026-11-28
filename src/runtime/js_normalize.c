@@ -75,10 +75,12 @@ typedef struct {
     size_t len, cap;
 } CpBuf;
 
+/* Growing is a GC safe point, as making the result is (js_realloc_safe): the string being
+ * normalized is the caller's, rooted, and nothing else here is a cell */
 static bool cp_push(CpBuf *b, uint32_t c) {
     if (b->len == b->cap) {
         size_t ncap = b->cap ? b->cap * 2 : 64;
-        uint32_t *n = js_realloc_raw(b->vm, b->cp, b->cap * sizeof *n, ncap * sizeof *n);
+        uint32_t *n = js_realloc_safe(b->vm, b->cp, b->cap * sizeof *n, ncap * sizeof *n);
         if (!n)
             return false;
         b->cp = n;
@@ -208,7 +210,7 @@ JsString *js_normalize(JsContext *ctx, JsString *s, int form) {
         for (size_t k = 0; k < b.len; k++)
             units += b.cp[k] > 0xFFFF ? 2 : 1;
         too_long = units > JS_MAX_STRING_UNITS;
-        uint16_t *u = units && !too_long ? js_realloc_raw(vm, NULL, 0, units * sizeof *u) : NULL;
+        uint16_t *u = units && !too_long ? js_realloc_safe(vm, NULL, 0, units * sizeof *u) : NULL;
         if (u || (!units && !too_long)) {
             size_t n = 0;
             for (size_t k = 0; k < b.len; k++) {

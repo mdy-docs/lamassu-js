@@ -56,22 +56,17 @@ void js_weak_vm_free(JsVm *vm) {
     vm->eph_cap = vm->eph_len = 0;
 }
 
-/* A weak map's or set's KEY gets VALUE (ignored for a set). False on OOM. */
-static bool weak_put(JsVm *vm, JsWeakObj *w, JsValue key, JsValue value) {
-    js_work(256); /* hashing and probing, as a Map's set (js_mapobj.c) */
-    int64_t i = weak_find(w, key);
-    if (i >= 0) {
-        if (w->values)
-            w->values[(uint32_t)i] = value;
-        return true;
-    }
+/* KEY, which W does not have, joins it with VALUE (ignored for a set). False on OOM, with W as
+ * it was. Everything is read from W here, so it can be tried again after a collection, which
+ * prunes W. */
+static bool weak_append(JsVm *vm, JsWeakObj *w, JsValue key, JsValue value) {
     bool map = w->obj.obj_kind == JS_OBJ_WEAKMAP;
     if (map && !eph_reserve(vm))
         return false;
     if (!weak_reserve(vm, w, w->count + 1))
         return false;
     w->keys[w->count] = key;
-    if (w->obj.obj_kind == JS_OBJ_WEAKMAP)
+    if (map)
         w->values[w->count] = value;
     w->count++;
     if (!js_valindex_add(vm, &w->index, &w->index_cap, w->keys, w->count, w->count - 1)) {
@@ -81,6 +76,46 @@ static bool weak_put(JsVm *vm, JsWeakObj *w, JsValue key, JsValue value) {
     if (map)
         vm->weak_entries++;
     return true;
+}
+
+/* A weak map's or set's KEY, when it has it, gets VALUE (ignored for a set). False: it has no
+ * such key. */
+static bool weak_replace(JsWeakObj *w, JsValue key, JsValue value) {
+    js_work(256); /* hashing and probing, as a Map's set (js_mapobj.c) */
+    int64_t i = weak_find(w, key);
+    if (i >= 0 && w->values)
+        w->values[(uint32_t)i] = value;
+    return i >= 0;
+}
+
+/* A weak map's or set's KEY gets VALUE (ignored for a set). False on OOM. Never collects: for
+ * the tables the runtime keeps on the side, whose callers hold what they like. */
+static bool weak_put(JsVm *vm, JsWeakObj *w, JsValue key, JsValue value) {
+    return weak_replace(w, key, value) || weak_append(vm, w, key, value);
+}
+
+/* weak_put for the natives: a new key is a GC safe point, as a Map's is (mapobj_set): when the
+ * heap limit refuses the table's growth, a collection and one more try. The table, the key and
+ * the value are kept here, and everything else the caller holds is rooted. */
+static bool weak_put_safe(JsVm *vm, JsWeakObj *w, JsValue key, JsValue value) {
+    if (weak_replace(w, key, value))
+        return true;
+    bool ok = !vm->gc_stress && weak_append(vm, w, key, value);
+    if (ok || (!vm->gc_stress && !vm->gc_wanted))
+        return ok; /* done, or refused and not by the heap limit */
+    JsValue wv = js_value_from_cell(&w->obj.gc);
+    js_gc_protect(vm, &wv);
+    js_gc_protect(vm, &key);
+    js_gc_protect(vm, &value);
+    js_gc_safe_point(vm);
+    if (vm->gc_stress)
+        ok = weak_append(vm, w, key, value);
+    if (!ok && js_gc_make_room(vm) && !(ok = weak_append(vm, w, key, value)))
+        js_gc_no_room(vm);
+    js_gc_unprotect(vm, &value);
+    js_gc_unprotect(vm, &key);
+    js_gc_unprotect(vm, &wv);
+    return ok;
 }
 
 /* Removes the entry at I, moving the last one into its place (there is no order to keep).
@@ -390,7 +425,7 @@ static bool wm_set(JsContext *ctx, JsValue tv, const JsValue *args, int argc, Js
         return false;
     if (!weak_ok(ARG(0)))
         return nthrow(ctx, r, "TypeError: Invalid value used as weak map key");
-    if (!weak_put(ctx->vm, w, ARG(0), ARG(1)))
+    if (!weak_put_safe(ctx->vm, w, ARG(0), ARG(1)))
         return nthrow(ctx, r, "out of memory");
     *r = tv;
     return true;
@@ -437,7 +472,7 @@ static bool wm_getOrInsert(JsContext *ctx, JsValue tv, const JsValue *args, int 
         *r = w->values[(uint32_t)i];
         return true;
     }
-    if (!weak_put(ctx->vm, w, ARG(0), ARG(1)))
+    if (!weak_put_safe(ctx->vm, w, ARG(0), ARG(1)))
         return nthrow(ctx, r, "out of memory");
     *r = ARG(1);
     return true;
@@ -462,7 +497,7 @@ static bool wm_getOrInsertComputed(JsContext *ctx, JsValue tv, const JsValue *ar
     bool ok = js_call(ctx, ARG(1), js_undefined(), &key, 1, &val);
     if (ok) {
         js_gc_protect(ctx->vm, &val);
-        if (!weak_put(ctx->vm, w, key, val)) {
+        if (!weak_put_safe(ctx->vm, w, key, val)) {
             js_gc_unprotect(ctx->vm, &val);
             val = js_error_from_ascii(ctx, "out of memory");
             ok = false;
@@ -502,7 +537,7 @@ static bool ws_add(JsContext *ctx, JsValue tv, const JsValue *args, int argc, Js
         return false;
     if (!weak_ok(ARG(0)))
         return nthrow(ctx, r, "TypeError: Invalid value used in weak set");
-    if (!weak_put(ctx->vm, w, ARG(0), js_undefined()))
+    if (!weak_put_safe(ctx->vm, w, ARG(0), js_undefined()))
         return nthrow(ctx, r, "out of memory");
     *r = tv;
     return true;
@@ -549,7 +584,8 @@ static bool g_WeakSet(JsContext *ctx, JsValue tv, const JsValue *args, int argc,
 
 /* ---- WeakRef ---- */
 
-/* AddToKeptObjects: TARGET stays alive to the end of the job */
+/* AddToKeptObjects: TARGET stays alive to the end of the job. A GC safe point (weak_put_safe):
+ * the two callers are natives, with a WeakRef they made kept. */
 static bool keep_during_job(JsContext *ctx, JsValue target) {
     if (!ctx->weak_kept) {
         JsValue kv;
@@ -560,7 +596,7 @@ static bool keep_during_job(JsContext *ctx, JsValue target) {
             return false;
         ctx->weak_kept = js_value_object(kv);
     }
-    return weak_put(ctx->vm, (JsWeakObj *)ctx->weak_kept, target, js_undefined());
+    return weak_put_safe(ctx->vm, (JsWeakObj *)ctx->weak_kept, target, js_undefined());
 }
 
 void js_weak_mark_kept(JsVm *vm, JsObject *kept) {
@@ -637,6 +673,15 @@ static bool g_FinalizationRegistry(JsContext *ctx, JsValue tv, const JsValue *ar
     return true;
 }
 
+/* Room for one more registration: in the table, and in the pending list, which has room for
+ * every registration so that the collector never allocates */
+static bool fr_reserve(JsVm *vm, JsWeakObj *w) {
+    uint32_t need = w->count + w->pending_count + 1;
+    return js_valindex_reserve(vm, &w->pending, &w->pending_cap, need) &&
+           js_valindex_reserve(vm, &w->pending_tokens, &w->pending_tcap, need) &&
+           weak_reserve(vm, w, w->count + 1);
+}
+
 static bool fr_register(JsContext *ctx, JsValue tv, const JsValue *args, int argc, JsValue *r) {
     JsWeakObj *w;
     if (!this_weak(ctx, tv, JS_OBJ_FINREG, "FinalizationRegistry", &w, r))
@@ -648,12 +693,14 @@ static bool fr_register(JsContext *ctx, JsValue tv, const JsValue *args, int arg
         return nthrow(ctx, r, "TypeError: FinalizationRegistry.prototype.register: target and holdings must not be same");
     if (!weak_ok(token) && !js_is_undefined(token))
         return (*r = js_error_fmt(ctx, "TypeError: Invalid unregisterToken ('%v')", token)), false;
-    /* the pending list has room for every registration, so the collector never allocates */
-    uint32_t need = w->count + w->pending_count + 1;
-    if (!js_valindex_reserve(ctx->vm, &w->pending, &w->pending_cap, need) ||
-        !js_valindex_reserve(ctx->vm, &w->pending_tokens, &w->pending_tcap, need))
-        return nthrow(ctx, r, "out of memory");
-    if (!weak_reserve(ctx->vm, w, w->count + 1))
+    /* A GC safe point (js_gc_safe_point): the registry and the three values are this native's
+     * receiver and arguments. A collection moves the registrations whose targets died to the
+     * pending list, so the room is worked out again after one. */
+    js_gc_safe_point(ctx->vm);
+    bool room = fr_reserve(ctx->vm, w);
+    if (!room && js_gc_make_room(ctx->vm) && !(room = fr_reserve(ctx->vm, w)))
+        js_gc_no_room(ctx->vm);
+    if (!room)
         return nthrow(ctx, r, "out of memory");
     w->keys[w->count] = target;
     w->values[w->count] = held;

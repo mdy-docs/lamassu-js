@@ -1201,7 +1201,7 @@ static bool run_iterator(JsContext *ctx, JsValue tv, const JsValue *args, int ar
             break;
         }
         if (mode == RUN_TO_ARRAY) {
-            if (!js_array_append(vm, js_value_object(acc), v)) {
+            if (!js_array_append_safe(vm, js_value_object(acc), v)) {
                 *r = js_oom_value(vm);
                 ok = false;
             }

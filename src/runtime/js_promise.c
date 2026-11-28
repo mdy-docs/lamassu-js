@@ -41,11 +41,15 @@ JsPromise *js_promise_alloc(JsContext *ctx) {
 
 /* ---- microtask queue ---- */
 
+/* The node a reservation was made for (job_reserve): the reservation is spent with it. */
 static JsJob *job_alloc(JsVm *vm) {
     JsJob *job;
+    if (vm->jobs_owed)
+        vm->jobs_owed--;
     if (vm->jobs_free) {
         job = vm->jobs_free;
         vm->jobs_free = job->next;
+        vm->jobs_free_n--;
     } else {
         job = js_realloc_raw(vm, NULL, 0, sizeof(JsJob));
         if (!job)
@@ -72,33 +76,37 @@ static void job_enqueue(JsVm *vm, JsJob *job) {
 }
 
 /*
- * Recycled job nodes kept for reuse. The free list used to be unbounded, which
- * was invisible until heap_limit started being enforced against it: a guest
- * that queues a microtask per turn (`function f(){ Promise.resolve().then(f) }`)
- * runs its budget out, every job is abandoned, and the nodes it churned through
- * stay parked for the VM's lifetime — the guest's heap ends up full of memory
- * the collector cannot see and nothing will ever reuse. Trimming after a drain
- * keeps the fast path (a warm pool for the common case of a few pending
- * reactions) without letting one burst pin the heap.
+ * The job nodes kept (vm->jobs_free) are of two kinds, and the list is counted to tell them
+ * apart: JOBS_OWED of its JOBS_FREE_N nodes are the reserve, one for each reaction waiting on
+ * a promise (job_reserve), and the rest are spare, back from jobs that have run. The spare
+ * ones are memory the collector cannot see, so there are never more than JS_JOBS_FREE_MAX of
+ * them: enough that a reaction and the job it becomes pass one node back and forth without
+ * touching the allocator, and no more.
+ *
+ * The bound holds at every moment and not only once the queue has drained. It used to be
+ * applied after a drain, and a drain can be the whole of a program: an async function's loop
+ * (`for (...) await f()`) runs from one job to the next without the queue ever emptying, each
+ * turn reserving one node and returning one, and the list grew by a node a turn for as long
+ * as the loop ran, 110 bytes an `await` that no collection could have back. And what the drain
+ * then kept was JS_JOBS_FREE_MAX nodes whatever was reserved, so with more reactions than that
+ * waiting on a host's promises the reserve was no longer there.
  */
 #define JS_JOBS_FREE_MAX 64
 
 static void jobs_free_trim(JsVm *vm) {
-    size_t kept = 0;
-    JsJob **link = &vm->jobs_free;
-    while (*link) {
-        if (kept < JS_JOBS_FREE_MAX) {
-            kept++;
-            link = &(*link)->next;
-            continue;
-        }
-        JsJob *dead = *link;
-        *link = dead->next;
+    while (vm->jobs_free_n > vm->jobs_owed + JS_JOBS_FREE_MAX) {
+        JsJob *dead = vm->jobs_free;
+        vm->jobs_free = dead->next;
+        vm->jobs_free_n--;
         js_realloc_raw(vm, dead, sizeof *dead, 0);
     }
 }
 
 static void job_recycle(JsVm *vm, JsJob *job) {
+    if (vm->jobs_free_n >= vm->jobs_owed + JS_JOBS_FREE_MAX) {
+        js_realloc_raw(vm, job, sizeof *job, 0);
+        return;
+    }
     job->value = js_undefined();
     job->on_fulfilled = js_undefined();
     job->on_rejected = js_undefined();
@@ -106,6 +114,13 @@ static void job_recycle(JsVm *vm, JsJob *job) {
     job->fiber = NULL;
     job->next = vm->jobs_free;
     vm->jobs_free = job;
+    vm->jobs_free_n++;
+}
+
+/* A reaction that will never be scheduled (its promise was collected unsettled) gives its
+ * reservation up: the node is spare from here, and the next trim may free it. */
+void js_job_unreserve(JsVm *vm) {
+    vm->jobs_owed--;
 }
 
 void js_gc_mark_jobs(JsVm *vm) {
@@ -148,6 +163,7 @@ void js_jobs_free_all(JsVm *vm) {
         j = n;
     }
     vm->jobs_head = vm->jobs_tail = vm->jobs_free = NULL;
+    vm->jobs_free_n = 0; /* jobs_owed stays: the reactions go with their promises, after this */
 }
 
 /* ---- settlement ---- */
@@ -238,21 +254,32 @@ static void add_reaction(JsContext *ctx, JsPromise *p, JsReaction *rx) {
 }
 
 /*
- * Puts one spare job node on the free list. Every reaction reserves the node it
+ * Reserves one job node on the free list. Every reaction reserves the node it
  * will need when the promise settles, because settlement is a point with no way
  * to report failure: a dropped job leaves an `await` pending forever and a
  * `.then` that never runs, which a host cannot tell apart from work that is
  * legitimately still outstanding. Registration CAN fail visibly, so the
- * allocation belongs there. job_alloc takes from the reserve, and job_recycle
- * returns nodes there; a job queued without a reaction (job_new) adds the node
- * it takes, so the reserve is never raided.
+ * allocation belongs there. A spare node on the list becomes the reserved one;
+ * with none spare, one is made. job_alloc takes a reserved node and spends the
+ * reservation, and job_recycle returns the node as a spare; a job queued without
+ * a reaction (job_new) reserves the node it takes, so the reserve is never raided.
+ *
+ * Making the node is a GC safe point (js_realloc_safe), and so is making a reaction: a script
+ * that caught an out-of-memory error and let go of what it held is not refused a `then` or an
+ * `await` over what it let go of. Every caller keeps the promises and the handlers it holds,
+ * or has them in a job that is running. A collection can give reservations back
+ * (js_job_unreserve), which leaves this node spare and nothing wrong.
  */
 static bool job_reserve(JsVm *vm) {
-    JsJob *job = js_realloc_raw(vm, NULL, 0, sizeof(JsJob));
-    if (!job)
-        return false;
-    job->next = vm->jobs_free;
-    vm->jobs_free = job;
+    if (vm->jobs_free_n <= vm->jobs_owed) {
+        JsJob *job = js_realloc_safe(vm, NULL, 0, sizeof(JsJob));
+        if (!job)
+            return false;
+        job->next = vm->jobs_free;
+        vm->jobs_free = job;
+        vm->jobs_free_n++;
+    }
+    vm->jobs_owed++;
     return true;
 }
 
@@ -264,9 +291,11 @@ static JsJob *job_new(JsVm *vm) {
 static JsReaction *reaction_alloc(JsContext *ctx) {
     if (!job_reserve(ctx->vm))
         return NULL;
-    JsReaction *rx = js_realloc_raw(ctx->vm, NULL, 0, sizeof(JsReaction));
-    if (!rx)
+    JsReaction *rx = js_realloc_safe(ctx->vm, NULL, 0, sizeof(JsReaction));
+    if (!rx) {
+        js_job_unreserve(ctx->vm);
         return NULL;
+    }
     rx->next = NULL;
     rx->kind = RX_THEN;
     rx->on_fulfilled = js_undefined();
@@ -385,7 +414,10 @@ JsPromise *js_promise_then(JsContext *ctx, JsPromise *p, JsValue on_f, JsValue o
 }
 
 bool js_promise_await(JsContext *ctx, JsPromise *p, JsFiber *fiber) {
+    JsValue pv = js_value_from_cell(&p->gc); /* it may be new, and the reaction is a GC safe point */
+    js_gc_protect(ctx->vm, &pv);
     JsReaction *rx = reaction_alloc(ctx);
+    js_gc_unprotect(ctx->vm, &pv);
     if (!rx)
         return false;
     rx->kind = RX_AWAIT;

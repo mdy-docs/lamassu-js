@@ -1343,12 +1343,9 @@ static bool fetch_star_exports(JsContext *ctx, FetchWalk *w, JsModule *root) {
     return ok;
 }
 
-/* M's namespace is about to be taken (V8's GetModuleNamespace): the names its `export *` bring
- * join it, once. False on OOM. */
-static bool ensure_namespace(JsContext *ctx, JsModule *m) {
-    m->ns_wanted = true;
-    if (m->ns_ready || m->synthetic)
-        return true;
+/* One walk for M's namespace. False on OOM, with the names it had put already left in place:
+ * a later walk finds them bound and adds the rest. */
+static bool fetch_namespace(JsContext *ctx, JsModule *m) {
     FetchWalk w;
     memset(&w, 0, sizeof w);
     bool ok = fetch_star_exports(ctx, &w, m);
@@ -1356,6 +1353,21 @@ static bool ensure_namespace(JsContext *ctx, JsModule *m) {
         w.visited[i]->fetch_mark = false;
     js_realloc_raw(ctx->vm, w.visited, (size_t)w.cap * sizeof(JsModule *), 0);
     js_realloc_raw(ctx->vm, w.frames, (size_t)w.frame_cap * sizeof(FetchFrame), 0);
+    return ok;
+}
+
+/* M's namespace is about to be taken (V8's GetModuleNamespace): the names its `export *` bring
+ * join it, once. False on OOM. A GC safe point (js_gc_safe_point), between walks and never in
+ * one: when the heap limit refuses a walk its room, a collection and one more walk. M is the
+ * caller's, rooted, and the modules a walk meets are M's. */
+static bool ensure_namespace(JsContext *ctx, JsModule *m) {
+    m->ns_wanted = true;
+    if (m->ns_ready || m->synthetic)
+        return true;
+    js_gc_safe_point(ctx->vm);
+    bool ok = fetch_namespace(ctx, m);
+    if (!ok && js_gc_make_room(ctx->vm) && !(ok = fetch_namespace(ctx, m)))
+        js_gc_no_room(ctx->vm);
     if (ok)
         m->ns_ready = true;
     return ok;

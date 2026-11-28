@@ -321,6 +321,7 @@ bool js_promise_await(JsContext *ctx, JsPromise *p, JsFiber *fiber);
  * fiber->error), -1 out of memory */
 int js_promise_await_value(JsContext *ctx, JsValue v, JsFiber *fiber);
 void js_gc_mark_jobs(JsVm *vm);   /* mark the microtask queue */
+void js_job_unreserve(JsVm *vm); /* a reaction went with its promise, unsettled */
 void js_jobs_free_all(JsVm *vm);  /* free queue + recycled nodes at teardown */
 bool js_promise_builtins_init(JsContext *ctx);
 

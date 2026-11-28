@@ -258,6 +258,29 @@ void js_map_sort_keys(JsMap *m) {
     }
 }
 
+/*
+ * js_map_set_safe (lamassu_internal.h) is js_map_set as a GC safe point, as making a cell is
+ * (js_gc_safe_point): when the heap limit refuses the map's growth, a collection and one more
+ * try (a refused js_map_set leaves the map as it was). This is the collection and the try,
+ * and all of it under gc_stress. The key and the value are kept here; what M is part of, and
+ * everything else the caller holds across the call, is rooted. js_map_set itself never
+ * collects, and most of its callers could not stand it.
+ */
+bool js_map_set_slow(JsVm *vm, JsMap *m, JsString *key, JsValue value) {
+    if (!vm->gc_stress && !vm->gc_wanted)
+        return false; /* refused, and not by the heap limit */
+    JsValue kv = js_value_from_cell(&key->gc);
+    js_gc_protect(vm, &kv);
+    js_gc_protect(vm, &value);
+    js_gc_safe_point(vm);
+    bool ok = vm->gc_stress && js_map_set(vm, m, key, value);
+    if (!ok && js_gc_make_room(vm) && !(ok = js_map_set(vm, m, key, value)))
+        js_gc_no_room(vm);
+    js_gc_unprotect(vm, &value);
+    js_gc_unprotect(vm, &kv);
+    return ok;
+}
+
 bool js_map_set(JsVm *vm, JsMap *m, JsString *key, JsValue value) {
     JsMapEntry *have = js_map_find(m, key);
     if (have) {

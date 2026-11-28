@@ -87,20 +87,44 @@ those pages count whole, their unused room included. The collector's mark stack
 is charged too, sized from the cell count before marking begins rather than
 grown in the middle of it, where a refusal could not have been reported.
 
-A block that grows is refused at the limit without a collection. Collections
-start where cells are made (the safe points of the rooting contract, the ones
-`gc_stress` exercises), and under a limit the collector paces itself by the
-room left: the next collection comes when half of what was free after the last
-one has been used, however little that is, so that garbage does not stand in a
-buffer's way for long, and a refusal asks for a collection at the next safe
-point whatever the pacing says. The cost is that a single buffer wanting more
-than about half of the free room can be refused while garbage that would have
-made room for it is still uncollected (the script sees `Error: out of memory`,
-and finds the room there if it tries again), and that a script working in the
-last of its heap collects every few allocations. That is its own to pay: each
-collection charges what it marked to the running budget (see *Bound
-wall-clock*). A host that sets a heap limit and no fuel has no such stop, and
-such a script runs slowly where it used to be refused early.
+A block that grows is refused at the limit without a collection wherever its
+caller holds values the collector cannot see, which is most places. Collections
+start at safe points: where cells are made (the rooting contract's, the ones
+`gc_stress` exercises), and where a block is asked for with everything rooted
+and says so (`js_realloc_safe` and the `_safe` variants of the array and table
+calls, `js_gc.c`). At one of those a refusal is followed by a collection and a
+second try, as it is for a cell. They are the places a script reaches as the
+first request of an operation: a string builder's buffer, an array's elements,
+an object's properties, a Map's, Set's or WeakMap's tables, the memory of a
+regular expression match, the stack and frames of a call, a BigInt's digits,
+an error's frames and text, a promise's reactions. So a script is told it is
+out of memory when its heap is full of what it still holds, and not when it is
+full of what it has dropped: one that catches the error and lets go finds the
+room at its next line (`test_safe_points.c`).
+
+Under a limit the collector also paces itself by the room left: the next
+collection comes when half of what was free after the last one has been used,
+however little that is, and a refusal anywhere asks for a collection at the
+next safe point whatever the pacing says. Two things remain:
+
+- A request deeper in an operation that is not a safe point (a sort writing
+  its result back, the properties `JSON.parse` sets, the values `Promise.all`
+  gathers, a module's link pass) can be refused while garbage is uncollected,
+  when what the operation asked for before it happened to fit. The script sees
+  `Error: out of memory`, and finds the room there if it tries again.
+- Room freed in small blocks is room for small blocks. Blocks of up to 256
+  bytes come from 2 KB pages, taken from the host in chunks of 4 to 32, and a
+  chunk goes back only when every page in it is empty. A heap that was filled
+  with small objects and has dropped most of them, with the survivors
+  scattered among the chunks, has its free room in pages that serve small
+  blocks only, and a request for more than 256 bytes can be refused with most
+  of the limit unused. Collecting again does not help: nothing moves.
+
+The cost of the pacing is that a script working in the last of its heap
+collects every few allocations. That is its own to pay: each collection
+charges what it marked to the running budget (see *Bound wall-clock*). A host
+that sets a heap limit and no fuel has no such stop, and such a script runs
+slowly where it used to be refused early.
 Individual operations have their own ceilings:
 `JS_MAX_STRING_UNITS` for anything that builds a string (enforced in
 `js_string_cell_new` and `js_concat_cells`, so no string cell can exceed it, and
@@ -258,6 +282,18 @@ still be compensating for them:
   being interned went the same way when the atom table grew. A guest could pick
   the moment by filling the heap. Collections now start only where cells are
   made; a block refused at the limit asks for one there (`JsVm.gc_wanted`).
+- A block refused at the heap limit is tried again after a collection wherever
+  everything is rooted. With the change above the limit refused a builtin's
+  first buffer while garbage stood, so a script that caught an out-of-memory
+  error and dropped everything got a second one from its next line: 100 of the
+  187 operations of `test_safe_points.c` did, after a heap full of strings.
+  Unlike the collection every growing block used to run, these safe points are
+  named (`js_realloc_safe`, the `_safe` array and table calls), each one was
+  audited for what its callers hold, and `gc_stress` collects at every one of
+  them, where it never looked before.
+- A job's queue node goes back to the heap when the job has run. It was kept
+  until the queue drained, which a module awaiting in a loop never lets it: 110
+  bytes an await, so `for (;;) await null` ran out of memory under any limit.
 - The collector's marking is charged to the budget by the collection that does
   it. It used to be averaged into every allocation's charge, which was right
   for a heap that grows and wrong by twenty times for one held at seven
@@ -341,6 +377,12 @@ specifically for this threat model:
   buffer, a page for small blocks, the cut of an error's frames): the host never
   hands out more than the limit, nothing is left behind, and under ASan nothing
   is used after the collector freed it.
+- `test_safe_points.c` fills a heap to its limit, drops what filled it, and
+  runs one operation, for each of 187 operations and two ways of filling
+  (objects, and strings of every small size, so that the operation's first
+  request for a buffer is the one refused): none may answer "out of memory".
+  The same operations then run under `gc_stress`, which collects at each of the
+  safe points that make the answer possible.
 
 When adding an opcode, add its row to the verifier's op-info table *and* check
 whether it touches runtime state the verifier models. Operand-stack depth and

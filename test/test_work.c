@@ -504,7 +504,10 @@ static const Case cases[] = {
      "for (let k = 0; k < $N; k++) v = st.has(ks[k]);", 20000},
     /* weak tables */
     {"const w = new WeakMap(), ks = []; for (let k = 0; k < $N; k++) { const o = {}; ks.push(o); w.set(o, k); }",
-     "for (let k = 0; k < 64; k++) { w.delete(ks[k]); w.set(ks[k], k); }", 20000},
+     /* the same 64 keys, round after round: what is timed is the table's work and not the
+      * first touch of 64 cold slots, which in the larger table was most of 40 us and by itself
+      * three times the smaller one's on a busy machine */
+     "for (let r = 0; r < 100; r++) for (let k = 0; k < 64; k++) { w.delete(ks[k]); w.set(ks[k], k); }", 20000},
     {"let v; const w = new WeakMap(), ks = []; for (let k = 0; k < $N; k++) { const o = {}; ks.push(o); w.set(o, k); }",
      "for (let k = 0; k < $N; k++) v = w.get(ks[k]);", 20000},
     {"let v; const w = new WeakMap(), ks = []; for (let k = 0; k < $N; k++) { const o = {}; ks.push(o); w.set(o, k); }",

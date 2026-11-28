@@ -131,7 +131,8 @@ void  js_vm_free(JsVm *vm);
  * paces the collector. Held: the bytes realloc_fn has handed out and not had back, which is what
  * heap_limit caps. Held is the larger: small blocks are carved from pages the VM asks realloc_fn
  * for in chunks, and a page's unused room is held too. Chunks left empty by a collection go back
- * to realloc_fn at the one after, or at once when the limit is in the way of a request.
+ * to realloc_fn at the one after, or at once when the limit is in the way of a request. A chunk
+ * with one page in use stays whole: its empty pages serve small blocks and nothing larger.
  */
 size_t js_vm_allocated_bytes(const JsVm *vm);
 size_t js_vm_held_bytes(const JsVm *vm);

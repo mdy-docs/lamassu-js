@@ -21,13 +21,9 @@ static int64_t setobj_find(const JsSetObj *s, JsValue value) {
     return js_valindex_find(s->index, s->index_cap, s->items, value);
 }
 
-/* Already present: no-op (insertion order is unchanged, matching spec).
- * New: appended to the ordered array and recorded in the index. */
-static bool setobj_add(JsVm *vm, JsSetObj *s, JsValue value) {
-    js_work(256); /* hashing and probing, about 80 ns (lamassu_internal.h) */
-    value = js_normalize_map_key(value); /* store +0, never -0 */
-    if (setobj_find(s, value) >= 0)
-        return true;
+/* A new value: appended to the ordered array and recorded in the index. False with the set as
+ * it was (but for the room it found) when a block is refused. */
+static bool setobj_append(JsVm *vm, JsSetObj *s, JsValue value) {
     if (!js_valindex_reserve(vm, &s->items, &s->cap, s->used + 1))
         return false;
     s->items[s->used++] = value;
@@ -38,6 +34,29 @@ static bool setobj_add(JsVm *vm, JsSetObj *s, JsValue value) {
         return false;
     }
     return true;
+}
+
+/* Already present: no-op (insertion order is unchanged, matching spec). New: appended, which is
+ * a GC safe point as a Map's new key is (js_mapobj.c): the set and the value are kept here. */
+static bool setobj_add(JsVm *vm, JsSetObj *s, JsValue value) {
+    js_work(256); /* hashing and probing, about 80 ns (lamassu_internal.h) */
+    value = js_normalize_map_key(value); /* store +0, never -0 */
+    if (setobj_find(s, value) >= 0)
+        return true;
+    bool ok = !vm->gc_stress && setobj_append(vm, s, value);
+    if (ok || (!vm->gc_stress && !vm->gc_wanted))
+        return ok; /* done, or refused and not by the heap limit */
+    JsValue sv = js_value_from_cell(&s->obj.gc);
+    js_gc_protect(vm, &sv);
+    js_gc_protect(vm, &value);
+    js_gc_safe_point(vm);
+    if (vm->gc_stress)
+        ok = setobj_append(vm, s, value);
+    if (!ok && js_gc_make_room(vm) && !(ok = setobj_append(vm, s, value)))
+        js_gc_no_room(vm);
+    js_gc_unprotect(vm, &value);
+    js_gc_unprotect(vm, &sv);
+    return ok;
 }
 
 /* As Map's delete: out of the index, a tombstone in the order until the next compaction. */

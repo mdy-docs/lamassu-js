@@ -1057,7 +1057,9 @@ struct JsVm {
 
     /* microtask FIFO queue (raw allocations; a GC root) */
     JsJob *jobs_head, *jobs_tail;
-    JsJob *jobs_free;    /* recycled job nodes */
+    JsJob *jobs_free;    /* job nodes kept: the reserve and a few spare (js_promise.c) */
+    size_t jobs_free_n;  /* how many nodes JOBS_FREE holds */
+    size_t jobs_owed;    /* how many of them are spoken for: one for each reaction waiting */
     JsJob *running_job;  /* dequeued job currently executing; a GC root */
 
     /* The allocator's own state (js_pool.h). Last, so that what the interpreter and the
@@ -1306,6 +1308,9 @@ size_t js_units_common(const uint16_t *a, const uint16_t *b, size_t n); /* how m
  * bare vm-only allocator would leave them with. */
 JsObject *js_array_new_cell(JsContext *ctx, uint32_t reserve);
 bool js_array_append(JsVm *vm, JsObject *arr, JsValue v);
+/* append and set_index as GC safe points (js_object.c): the caller's other values are rooted */
+bool js_array_append_safe(JsVm *vm, JsObject *arr, JsValue v);
+bool js_array_set_index_safe(JsVm *vm, JsObject *arr, uint32_t idx, JsValue v);
 /* A new array of what `for (const x of V)` visits (an array's elements, a string's code points,
  * a Map's entries, a Set's values); NULL with *ERR set (V8's TypeError, or out of memory). */
 JsObject *js_iterable_to_array(JsContext *ctx, JsValue v, JsValue *err);
@@ -1339,6 +1344,13 @@ JsGcCell *js_gc_new_cell(JsVm *vm, JsGcKind kind, size_t size);
 JsGcCell *js_gc_new_cell_quiet(JsVm *vm, JsGcKind kind, size_t size); /* never collects */
 struct JsTrace *js_raise_trace(JsContext *ctx);
 bool js_gc_maybe(JsVm *vm); /* true when it collected */
+/* The safe points that make no cell (js_gc.c): where an operation that may need a block starts
+ * (gc_stress collects), the collection for a block the heap limit refused (true: try again),
+ * what to call when it is refused again, and the three for one block */
+void js_gc_safe_point(JsVm *vm);
+bool js_gc_make_room(JsVm *vm);
+void js_gc_no_room(JsVm *vm);
+void *js_realloc_safe(JsVm *vm, void *ptr, size_t old_size, size_t new_size);
 void js_gc_mark_value(JsVm *vm, JsValue v);
 void js_gc_mark_cell(JsVm *vm, JsGcCell *c);
 void js_gc_free_cell(JsVm *vm, JsGcCell *c, bool remove_atoms);
@@ -1346,7 +1358,12 @@ void js_gc_free_cell(JsVm *vm, JsGcCell *c, bool remove_atoms);
 /* ---- map (js_map.c) ---- */
 
 void    js_map_init(JsMap *m);
-bool    js_map_set(JsVm *vm, JsMap *m, JsString *key, JsValue value);
+bool    js_map_set(JsVm *vm, JsMap *m, JsString *key, JsValue value); /* never collects */
+bool    js_map_set_slow(JsVm *vm, JsMap *m, JsString *key, JsValue value);
+/* js_map_set as a GC safe point (js_map.c): the collection and the second try are out of line */
+static inline bool js_map_set_safe(JsVm *vm, JsMap *m, JsString *key, JsValue value) {
+    return (!vm->gc_stress && js_map_set(vm, m, key, value)) || js_map_set_slow(vm, m, key, value);
+}
 JsValue js_map_get(const JsMap *m, const JsString *key, bool *found);
 /* Where KEY (interned) sits in the entries, or JS_MAP_EMPTY: it stays there until the map is
  * rebuilt (a grow, a sort) or the key is deleted */
@@ -1395,6 +1412,7 @@ uint32_t  js_units_hash_from(uint32_t h, const uint16_t *units, size_t len);
 JsString *js_string_cell_new(JsVm *vm, const uint16_t *units, size_t len); /* NULL: OOM, or len > JS_MAX_STRING_UNITS */
 JsString *js_atoms_find(JsVm *vm, const uint16_t *units, size_t len, uint32_t hash);
 JsString *js_intern_cell(JsVm *vm, JsString *s); /* canonical string, or NULL on OOM */
+JsString *js_intern_cell_safe(JsVm *vm, JsString *s); /* the same, and a GC safe point */
 void      js_atoms_remove(JsVm *vm, JsString *s);
 void      js_atoms_free(JsVm *vm);
 

@@ -90,7 +90,15 @@ JsObject *js_array_new_cell(JsContext *ctx, uint32_t reserve) {
     o->elem_count = o->elem_cap = 0;
     o->proto = ctx->array_proto ? js_value_from_cell(&ctx->array_proto->gc) : js_undefined();
     if (reserve) {
-        o->elems = js_realloc_raw(vm, NULL, 0, (size_t)reserve * sizeof(JsValue));
+        if (!vm->gc_stress)
+            o->elems = js_realloc_raw(vm, NULL, 0, (size_t)reserve * sizeof(JsValue));
+        if (!o->elems && (vm->gc_stress || vm->gc_wanted)) {
+            /* a safe point: the array is a cell like any other by now, and nothing holds it yet */
+            JsValue av = js_value_from_cell(&o->gc);
+            js_gc_protect(vm, &av);
+            o->elems = js_realloc_safe(vm, NULL, 0, (size_t)reserve * sizeof(JsValue));
+            js_gc_unprotect(vm, &av);
+        }
         if (!o->elems)
             return NULL;
         o->elem_cap = reserve;
@@ -98,15 +106,17 @@ JsObject *js_array_new_cell(JsContext *ctx, uint32_t reserve) {
     return o;
 }
 
-static bool js_array_reserve(JsVm *vm, JsObject *arr, uint32_t want) {
+/* Room for WANT elements in ARR. SAFE: the block may be collected for (js_realloc_safe), which
+ * only a caller at a safe point asks. */
+static bool js_array_reserve(JsVm *vm, JsObject *arr, uint32_t want, bool safe) {
     if (want <= arr->elem_cap)
         return true;
     uint32_t ncap = arr->elem_cap ? arr->elem_cap * 2 : 8;
     while (ncap < want)
         ncap *= 2;
-    JsValue *ne = js_realloc_raw(vm, arr->elems,
-                                 (size_t)arr->elem_cap * sizeof(JsValue),
-                                 (size_t)ncap * sizeof(JsValue));
+    size_t old_size = (size_t)arr->elem_cap * sizeof(JsValue), new_size = (size_t)ncap * sizeof(JsValue);
+    JsValue *ne = safe ? js_realloc_safe(vm, arr->elems, old_size, new_size)
+                       : js_realloc_raw(vm, arr->elems, old_size, new_size);
     if (!ne)
         return false;
     arr->elems = ne;
@@ -114,30 +124,60 @@ static bool js_array_reserve(JsVm *vm, JsObject *arr, uint32_t want) {
     return true;
 }
 
+/* These two never collect: a caller may hold the array, the value and anything else in C locals
+ * only, and most do. Past the heap limit they fail though a collection would have made room;
+ * the _safe pair below is for the callers that can stand one. */
 bool js_array_append(JsVm *vm, JsObject *arr, JsValue v) {
-    /* Root v across the reserve: growth reallocates through js_realloc_raw,
-     * which can collect, and callers routinely pass a freshly-allocated cell
-     * that is otherwise only held in a C local. */
-    js_gc_protect(vm, &v);
-    bool ok = js_array_reserve(vm, arr, arr->elem_count + 1);
-    if (ok)
-        arr->elems[arr->elem_count++] = v;
-    js_gc_unprotect(vm, &v);
-    return ok;
+    if (!js_array_reserve(vm, arr, arr->elem_count + 1, false))
+        return false;
+    arr->elems[arr->elem_count++] = v;
+    return true;
 }
 
-bool js_array_set_index(JsVm *vm, JsObject *arr, uint32_t idx, JsValue v) {
+static bool array_set_index(JsVm *vm, JsObject *arr, uint32_t idx, JsValue v, bool safe) {
     if (idx < arr->elem_count) {
         arr->elems[idx] = v;
         return true;
     }
-    if (!js_array_reserve(vm, arr, idx + 1))
+    if (!js_array_reserve(vm, arr, idx + 1, safe))
         return false;
     for (uint32_t i = arr->elem_count; i < idx; i++)
         arr->elems[i] = js_undefined();
     arr->elems[idx] = v;
     arr->elem_count = idx + 1;
     return true;
+}
+
+bool js_array_set_index(JsVm *vm, JsObject *arr, uint32_t idx, JsValue v) {
+    return array_set_index(vm, arr, idx, v, false);
+}
+
+/*
+ * The same two as GC safe points, as making a cell is (js_gc_safe_point): when the heap limit
+ * refuses the growth, a collection and one more try. The array and the value are kept here;
+ * everything else the caller holds across the call is rooted. With room already there it is one
+ * comparison more.
+ */
+bool js_array_append_safe(JsVm *vm, JsObject *arr, JsValue v) {
+    if (arr->elem_count < arr->elem_cap && !vm->gc_stress) {
+        arr->elems[arr->elem_count++] = v;
+        return true;
+    }
+    return js_array_set_index_safe(vm, arr, arr->elem_count, v);
+}
+
+bool js_array_set_index_safe(JsVm *vm, JsObject *arr, uint32_t idx, JsValue v) {
+    bool done = !vm->gc_stress && array_set_index(vm, arr, idx, v, false);
+    if (done || (!vm->gc_stress && !vm->gc_wanted))
+        return done; /* or refused and not by the heap limit */
+    JsValue av = js_value_from_cell(&arr->gc);
+    js_gc_protect(vm, &av);
+    js_gc_protect(vm, &v);
+    js_gc_safe_point(vm);
+    bool ok = array_set_index(vm, arr, idx, v, true);
+    js_gc_unprotect(vm, &v);
+    js_gc_unprotect(vm, &av);
+    return ok;
 }
 
 /*
@@ -198,10 +238,10 @@ bool js_object_set(JsVm *vm, JsValue obj, JsValue key, JsValue value) {
             return false;
     }
     js_gc_maybe(vm); /* safe point: obj/key/value are caller-rooted */
-    JsString *k = js_intern_cell(vm, js_value_string(key));
+    JsString *k = js_intern_cell_safe(vm, js_value_string(key));
     if (!k)
         return false;
-    return js_map_set(vm, &js_value_object(obj)->props, k, value);
+    return js_map_set_safe(vm, &js_value_object(obj)->props, k, value);
 }
 
 bool js_object_delete(JsVm *vm, JsValue obj, JsValue key) {
@@ -300,10 +340,7 @@ bool js_array_set(JsVm *vm, JsValue arr, uint32_t index, JsValue value) {
      * unbounded allocation. */
     if (index >= o->elem_count && index - o->elem_count >= JS_MAX_ARRAY_GAP)
         return false;
-    js_gc_protect(vm, &value);      /* growth can collect */
-    bool ok = js_array_set_index(vm, o, index, value);
-    js_gc_unprotect(vm, &value);
-    return ok;
+    return js_array_set_index(vm, o, index, value); /* which never collects */
 }
 
 bool js_array_push(JsVm *vm, JsValue arr, JsValue value) {

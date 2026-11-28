@@ -200,6 +200,33 @@ JsString *js_intern_cell(JsVm *vm, JsString *s) {
     return s;
 }
 
+/* js_intern_cell as a GC safe point where S is new to the table (js_gc_safe_point), for the key
+ * of a property being set: when the heap limit refuses the table's growth, a collection and one
+ * more try. S is kept here, and everything else the caller holds is rooted. A collection takes
+ * strings out of the table and puts none in, so S is still new to it afterwards. */
+JsString *js_intern_cell_safe(JsVm *vm, JsString *s) {
+    if (s->interned)
+        return s;
+    JsString *found = js_atoms_find(vm, s->units, s->length, s->hash);
+    if (found)
+        return found;
+    bool ok = !vm->gc_stress && js_atoms_insert(vm, s);
+    if (!ok && (vm->gc_stress || vm->gc_wanted)) {
+        JsValue sv = js_value_from_cell(&s->gc);
+        js_gc_protect(vm, &sv);
+        js_gc_safe_point(vm);
+        if (vm->gc_stress)
+            ok = js_atoms_insert(vm, s);
+        if (!ok && js_gc_make_room(vm) && !(ok = js_atoms_insert(vm, s)))
+            js_gc_no_room(vm);
+        js_gc_unprotect(vm, &sv);
+    }
+    if (!ok)
+        return NULL;
+    s->interned = true;
+    return s;
+}
+
 void js_atoms_remove(JsVm *vm, JsString *s) {
     JsAtomTable *t = &vm->atoms;
     if (!t->capacity)

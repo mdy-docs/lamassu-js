@@ -97,8 +97,11 @@ static bool native_point(JsContext *ctx, JsValue this_val, const JsValue *args, 
 /* a host constructor that returns an object of its own */
 static bool native_make(JsContext *ctx, JsValue this_val, const JsValue *args, int argc, JsValue *result) {
     (void)this_val; (void)args; (void)argc;
+    JsVm *vm = js_context_vm(ctx);
     JsValue o = js_object_new(ctx);
-    js_object_set(js_context_vm(ctx), o, atom(js_context_vm(ctx), "own"), js_bool(true));
+    js_gc_protect(vm, &o); /* making the key and setting it are GC safe points */
+    js_object_set(vm, o, atom(vm, "own"), js_bool(true));
+    js_gc_unprotect(vm, &o);
     *result = o;
     return true;
 }

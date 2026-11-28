@@ -517,6 +517,14 @@ static JsString *to_prop_key(JsContext *ctx, JsValue key) {
     return js_intern_cell(vm, s);
 }
 
+/* to_prop_key for the key of a property about to be set, where a new key makes the table of
+ * interned strings grow: a GC safe point (js_intern_cell_safe). The base and the value are the
+ * caller's, rooted. */
+static JsString *to_prop_key_set(JsContext *ctx, JsValue key) {
+    JsString *s = js_is_string(key) ? js_value_string(key) : js_op_to_string(ctx, key);
+    return s ? js_intern_cell_safe(ctx->vm, s) : NULL;
+}
+
 static JsString *single_unit_string(JsVm *vm, uint16_t u) {
     return js_string_cell_new(vm, &u, 1);
 }
@@ -1455,7 +1463,7 @@ JS_NOINLINE static JsPropStatus cell_prop_set(JsContext *ctx, JsValue base, JsVa
         *errmsg = blocked;
         return JS_PROP_TYPE_ERROR;
     }
-    JsString *k = to_prop_key(ctx, key);
+    JsString *k = to_prop_key_set(ctx, key); /* a safe point, as js_cell_props above is */
     if (!k)
         return JS_PROP_OOM;
     bool has = false;
@@ -1478,7 +1486,7 @@ JS_NOINLINE static JsPropStatus cell_prop_set(JsContext *ctx, JsValue base, JsVa
             return JS_PROP_TYPE_ERROR;
         }
     }
-    if (!js_map_set(ctx->vm, &own->props, k, val))
+    if (!js_map_set_safe(ctx->vm, &own->props, k, val)) /* OWN is BASE's, which the caller roots */
         return JS_PROP_OOM;
     return JS_PROP_OK;
 }
@@ -1563,7 +1571,7 @@ static JsPropStatus set_property(JsContext *ctx, JsValue base, JsValue key,
         uint32_t idx;
         if (key_to_index(key, &idx)) {
             if (idx <= o->elem_count || idx - o->elem_count <= JS_MAX_ARRAY_GAP) {
-                if (!js_array_set_index(vm, o, idx, val))
+                if (!js_array_set_index_safe(vm, o, idx, val))
                     return JS_PROP_OOM;
                 return JS_PROP_OK;
             }
@@ -1595,15 +1603,15 @@ static JsPropStatus set_property(JsContext *ctx, JsValue base, JsValue key,
                 *errmsg = "RangeError: Invalid array length";
                 return JS_PROP_TYPE_ERROR;
             }
-            if (!js_array_set_index(vm, o, n - 1, js_undefined()))
+            if (!js_array_set_index_safe(vm, o, n - 1, js_undefined()))
                 return JS_PROP_OOM;
             return JS_PROP_OK;
         }
     }
-    JsString *k = to_prop_key(ctx, key);
+    JsString *k = to_prop_key_set(ctx, key);
     if (!k)
         return JS_PROP_OOM;
-    if (!js_map_set(vm, &o->props, k, val))
+    if (!js_map_set_safe(vm, &o->props, k, val)) /* base, key and val are the caller's, rooted */
         return JS_PROP_OOM;
     return JS_PROP_OK;
 }
@@ -1624,8 +1632,8 @@ JS_NOINLINE static JsPropStatus define_literal_prop(JsContext *ctx, JsValue base
         js_gc_unprotect(ctx->vm, &sk);
         return st;
     }
-    JsString *k = to_prop_key(ctx, key);
-    if (!k || !js_map_set(ctx->vm, &js_value_object(base)->props, k, val))
+    JsString *k = to_prop_key_set(ctx, key);
+    if (!k || !js_map_set_safe(ctx->vm, &js_value_object(base)->props, k, val))
         return JS_PROP_OOM;
     return JS_PROP_OK;
 }
@@ -1717,8 +1725,9 @@ bool js_spread_into_object(JsContext *ctx, JsObject *dst, JsValue src, JsString 
              * below (js_number_to_string can collect it otherwise). */
             JsValue cv = js_value_from_cell(&c->gc);
             js_gc_protect(vm, &cv);
-            JsString *k = js_intern_cell(vm, js_number_to_string(vm, i));
-            bool ok = k && js_map_set(vm, &dst->props, k, cv);
+            JsString *num = js_number_to_string(vm, i);
+            JsString *k = num ? js_intern_cell_safe(vm, num) : NULL;
+            bool ok = k && js_map_set_safe(vm, &dst->props, k, cv);
             js_gc_unprotect(vm, &cv);
             if (!ok)
                 return false;
@@ -1729,8 +1738,8 @@ bool js_spread_into_object(JsContext *ctx, JsObject *dst, JsValue src, JsString 
     if (o->obj_kind == JS_OBJ_ARRAY) {
         for (uint32_t i = 0; i < o->elem_count; i++) {
             JsString *num = js_number_to_string(vm, i);
-            JsString *k = num ? js_intern_cell(vm, num) : NULL;
-            if (!k || !js_map_set(vm, &dst->props, k, o->elems[i]))
+            JsString *k = num ? js_intern_cell_safe(vm, num) : NULL;
+            if (!k || !js_map_set_safe(vm, &dst->props, k, o->elems[i]))
                 return false;
         }
     }
@@ -1748,13 +1757,15 @@ bool js_spread_into_object(JsContext *ctx, JsObject *dst, JsValue src, JsString 
                 if (!js_prop_value(ctx, recv, e->value, &pv))
                     return false; /* the getter threw: pending */
                 js_gc_protect(vm, &pv);
-                bool ok = js_map_set(vm, &dst->props, ek, pv);
+                bool ok = js_map_set_safe(vm, &dst->props, ek, pv);
                 js_gc_unprotect(vm, &pv);
                 if (!ok)
                     return false;
                 continue;
             }
-            if (!js_map_set(vm, &dst->props, e->key, e->value))
+            /* a safe point (DST and SRC are the caller's, on the stack): a collection leaves O's
+             * table as it is, so the walk goes on from E */
+            if (!js_map_set_safe(vm, &dst->props, e->key, e->value))
                 return false;
         }
     }
@@ -1861,7 +1872,7 @@ __attribute__((noinline)) static bool update_slow(JsContext *ctx, JsFiber *fb, u
     JsValue nv;
     if (js_is_bigint(v)) {
         JsBigInt one = {{0}, 1, 1, false};
-        JsBigInt *o1 = js_realloc_raw(ctx->vm, NULL, 0, sizeof one + sizeof(uint32_t));
+        JsBigInt *o1 = js_realloc_safe(ctx->vm, NULL, 0, sizeof one + sizeof(uint32_t)); /* V is on the stack */
         if (!o1)
             return fail_oom(ctx);
         *o1 = one;
@@ -2335,7 +2346,9 @@ static void fiber_throw_units(JsContext *ctx, JsFiber *fb, const char *prefix,
         fiber_throw(ctx, fb, JS_STRING_LENGTH_ERROR);
         return;
     }
-    uint16_t *buf = js_realloc_raw(vm, NULL, 0, total * sizeof(uint16_t));
+    /* a safe point, as the string's cell below is: UNITS are the running function's (a note's
+     * text, a name in its constant pool), which its frame keeps */
+    uint16_t *buf = js_realloc_safe(vm, NULL, 0, total * sizeof(uint16_t));
     if (!buf) {
         fiber_throw(ctx, fb, prefix);
         return;
@@ -2353,6 +2366,9 @@ static void fiber_throw_units(JsContext *ctx, JsFiber *fb, const char *prefix,
     fb->failed = true;
 }
 
+/* NAME is a name in the running function's constant pool, as fiber_throw_units wants its units:
+ * the frame keeps it through the safe point, so nothing is kept here, and the dispatch loop,
+ * which this is inlined into, stays as it was. */
 static void fiber_throw_name(JsContext *ctx, JsFiber *fb, const char *prefix,
                              const JsString *name, const char *suffix) {
     fiber_throw_units(ctx, fb, prefix, name->units, name->length, suffix);
@@ -2523,7 +2539,7 @@ JS_COLD static JsObject *iter_rest_slow(JsContext *ctx, JsFiber *fb, JsValue *it
     JsValue v;
     int rc;
     while ((rc = iter_next_slow(ctx, fb, it_slot, idx_slot, &v)) > 0) {
-        if (!js_array_append(vm, out, v)) {
+        if (!js_array_append_safe(vm, out, v)) {
             fiber_throw(ctx, fb, "out of memory");
             rc = -1;
             break;
@@ -2659,7 +2675,7 @@ JS_COLD static bool spread_slow(JsContext *ctx, JsFiber *fb, const JsFunctionCel
     js_gc_protect(vm, &c.src); /* a Map's or Set's new iterator is held nowhere else */
     JsValue v;
     while ((rc = js_iter_next(ctx, &c, &v)) > 0) {
-        if (!js_array_append(vm, arr, v)) {
+        if (!js_array_append_safe(vm, arr, v)) {
             fiber_throw(ctx, fb, "out of memory");
             break;
         }
@@ -2906,9 +2922,12 @@ static bool object_set_ascii(JsContext *ctx, JsObject *obj, const char *key, JsV
     JsVm *vm = ctx->vm;
     js_gc_protect(vm, &v);
     JsString *k = js_ascii_cell(vm, key);
-    JsString *ik = k ? js_intern_cell(vm, k) : NULL;
+    JsString *ik = k ? js_intern_cell_safe(vm, k) : NULL;
     js_gc_unprotect(vm, &v);
-    if (!ik || !js_map_set(vm, &obj->props, ik, v))
+    /* safe points, as the key's cell above is: OBJ is the caller's, rooted. Every error object's
+     * `stack` and `message` come through here, so a refusal with garbage standing collects
+     * instead of turning the error being made into "out of memory". */
+    if (!ik || !js_map_set_safe(vm, &obj->props, ik, v))
         return false;
     if (attrs)
         js_map_add_attrs(&obj->props, ik, attrs);
@@ -2990,19 +3009,42 @@ static bool stack_ensure(JsVm *vm, JsFiber *fb, uint32_t need) {
     return true;
 }
 
-static bool frames_ensure(JsVm *vm, JsFiber *fb, uint32_t need) {
-    if (need <= fb->frame_cap)
-        return true;
-    uint32_t ncap = fb->frame_cap ? fb->frame_cap * 2 : 8;
-    while (ncap < need)
-        ncap *= 2;
-    JsFrame *nf = js_realloc_raw(vm, fb->frames, (size_t)fb->frame_cap * sizeof(JsFrame),
-                                 (size_t)ncap * sizeof(JsFrame));
-    if (!nf)
-        return false;
-    fb->frames = nf;
-    fb->frame_cap = ncap;
+/*
+ * Room for a call: NEED stack slots and one more frame, as a GC safe point as making a cell is
+ * (js_gc_safe_point: when the heap limit refuses either block, a collection and one more try).
+ * FB is rooted (running, or kept by who made it), and the callee, its this and its arguments
+ * are on its stack below sp. Nothing of FB has changed when it fails.
+ */
+JS_COLD static bool call_grow(JsVm *vm, JsFiber *fb, uint32_t need) {
+    js_gc_safe_point(vm);
+    if (need > fb->stack_cap) {
+        uint32_t ncap = fb->stack_cap ? fb->stack_cap * 2 : 64;
+        while (ncap < need)
+            ncap *= 2;
+        JsValue *ns = js_realloc_safe(vm, fb->stack, (size_t)fb->stack_cap * sizeof(JsValue),
+                                      (size_t)ncap * sizeof(JsValue));
+        if (!ns)
+            return false;
+        fb->stack = ns;
+        fb->stack_cap = ncap;
+    }
+    if (fb->frame_count == fb->frame_cap) {
+        uint32_t ncap = fb->frame_cap ? fb->frame_cap * 2 : 8;
+        JsFrame *nf = js_realloc_safe(vm, fb->frames, (size_t)fb->frame_cap * sizeof(JsFrame),
+                                      (size_t)ncap * sizeof(JsFrame));
+        if (!nf)
+            return false;
+        fb->frames = nf;
+        fb->frame_cap = ncap;
+    }
     return true;
+}
+
+/* With the room there, which is nearly every call, it is three comparisons. */
+static inline bool call_ensure(JsVm *vm, JsFiber *fb, uint32_t need) {
+    if (need <= fb->stack_cap && fb->frame_count < fb->frame_cap && !vm->gc_stress)
+        return true;
+    return call_grow(vm, fb, need);
 }
 
 /*
@@ -3016,7 +3058,9 @@ static int frame_setup(JsContext *ctx, JsFiber *fb, JsClosure *cl, uint32_t base
     JsFunctionCell *fn = cl->fn;
     if (fb->frame_count + fb->depth_base >= JS_MAX_FRAMES)
         return -2;
-    if (!stack_ensure(vm, fb, base + fn->n_locals + fn->max_stack + 8))
+    /* the frame's room too, here where the arguments are all below sp: further down the rest
+     * array and `arguments` sit above it */
+    if (!call_ensure(vm, fb, base + fn->n_locals + fn->max_stack + 8))
         return -1;
     bool has_rest = (fn->fn_flags & JS_FN_HAS_REST) != 0;
     bool uses_args = (fn->fn_flags & JS_FN_USES_ARGUMENTS) != 0;
@@ -3064,9 +3108,7 @@ static int frame_setup(JsContext *ctx, JsFiber *fb, JsClosure *cl, uint32_t base
     if (JS_UNLIKELY(fn->fn_flags & JS_FN_NEW_TARGET)) /* its hidden new.target local, after arguments */
         fb->stack[base + fn->n_params + 1] = is_construct ? js_value_from_cell(&cl->gc) : js_undefined();
 
-    if (!frames_ensure(vm, fb, fb->frame_count + 1))
-        return -1;
-    JsFrame *fr = &fb->frames[fb->frame_count++];
+    JsFrame *fr = &fb->frames[fb->frame_count++]; /* call_ensure made the room */
     fr->closure = cl;
     fr->ip = 0;
     fr->base = base;
@@ -3697,7 +3739,7 @@ run:; /* (re)load the top frame */
                 if (!is_array(PEEK(1)))
                     RT_THROW("internal error: array builder on non-array");
                 JsObject *a = js_value_object(PEEK(1));
-                if (!js_array_append(vm, a, PEEK(0)))
+                if (!js_array_append_safe(vm, a, PEEK(0)))
                     RT_THROW("out of memory");
                 fb->sp--;
                 break;
@@ -3711,7 +3753,7 @@ run:; /* (re)load the top frame */
                 if (is_plain_array(ctx, src)) {
                     JsObject *s = js_value_object(src);
                     for (uint32_t i = 0; i < s->elem_count; i++) {
-                        if (!js_array_append(vm, a, s->elems[i]))
+                        if (!js_array_append_safe(vm, a, s->elems[i]))
                             RT_THROW("out of memory");
                     }
                 } else if (is_plain_string(ctx, src)) {
@@ -3723,7 +3765,7 @@ run:; /* (re)load the top frame */
                             s->units[i + 1] <= 0xDFFF)
                             n = 2;
                         JsString *c = js_string_cell_new(vm, s->units + i, n);
-                        if (!c || !js_array_append(vm, a, js_value_from_cell(&c->gc)))
+                        if (!c || !js_array_append_safe(vm, a, js_value_from_cell(&c->gc)))
                             RT_THROW("out of memory");
                         i += n;
                     }
@@ -4116,7 +4158,8 @@ run:; /* (re)load the top frame */
                 uint32_t target = READ_U32();
                 if (fb->try_count == fb->try_cap) {
                     uint32_t ncap = fb->try_cap ? fb->try_cap * 2 : 8;
-                    JsTryEntry *nt = js_realloc_raw(vm, fb->trys,
+                    /* a GC safe point, as any instruction that makes a cell */
+                    JsTryEntry *nt = js_realloc_safe(vm, fb->trys,
                                                     (size_t)fb->try_cap * sizeof(JsTryEntry),
                                                     (size_t)ncap * sizeof(JsTryEntry));
                     if (!nt)
@@ -4461,10 +4504,21 @@ static JsFiber *spawn_fiber(JsContext *ctx, JsClosure *cl, JsValue this_val,
     JsVm *vm = ctx->vm;
     *err = NULL;
 
-    /* Root cl/this across the fiber allocation (a GC safe point); args are
-     * kept alive by the caller's fiber, which is still ctx->fiber here. */
+    /* cl and this are kept until they are on the new fiber's stack: making the fiber is a GC
+     * safe point, and so is making its stack. Not when a finished fiber's buffers have the
+     * room, which is every call a native makes after its first: nothing is made then. args are
+     * the caller's, rooted: its fiber's stack, or what a native keeps. */
     JsGcCell *fc;
     JsFiber *fb;
+    JsValue cl_val = js_value_from_cell(&cl->gc);
+    uint32_t need = (uint32_t)(2 + argc) + cl->fn->n_locals + cl->fn->max_stack + 8;
+    bool keep = vm->gc_stress || !ctx->fiber_pool_n ||
+                need > ctx->fiber_pool[ctx->fiber_pool_n - 1]->stack_cap ||
+                !ctx->fiber_pool[ctx->fiber_pool_n - 1]->frame_cap;
+    if (keep) {
+        js_gc_protect(vm, &cl_val);
+        js_gc_protect(vm, &this_val);
+    }
     if (ctx->fiber_pool_n) { /* a finished one: its buffers kept, everything else as new */
         fb = ctx->fiber_pool[--ctx->fiber_pool_n];
         fc = &fb->gc;
@@ -4480,17 +4534,13 @@ static JsFiber *spawn_fiber(JsContext *ctx, JsClosure *cl, JsValue this_val,
         fb->frame_cap = frame_cap;
         fb->try_cap = try_cap;
     } else {
-        JsValue cl_val = js_value_from_cell(&cl->gc);
-        js_gc_protect(vm, &cl_val);
-        js_gc_protect(vm, &this_val);
         fc = js_gc_new_cell(vm, JS_KIND_FIBER, sizeof(JsFiber));
-        js_gc_unprotect(vm, &this_val);
-        js_gc_unprotect(vm, &cl_val);
-        if (!fc) {
+        if (!fc) { /* no pooled fiber: kept */
+            js_gc_unprotect(vm, &this_val);
+            js_gc_unprotect(vm, &cl_val);
             *err = "out of memory";
             return NULL;
         }
-        cl = (JsClosure *)js_value_cell(cl_val);
         fb = (JsFiber *)fc;
         memset((char *)fb + sizeof(JsGcCell), 0, sizeof *fb - sizeof(JsGcCell));
     }
@@ -4498,21 +4548,25 @@ static JsFiber *spawn_fiber(JsContext *ctx, JsClosure *cl, JsValue this_val,
 
     /*
      * Root the new fiber for the rest of setup. Until the caller installs it as
-     * ctx->fiber it is reachable from nothing, and the work below allocates:
-     * stack_ensure can collect once a heap_limit is set, and frame_setup builds
-     * the rest-parameter array outright. Collecting here frees the fiber whose
+     * ctx->fiber it is reachable from nothing (one from the pool is no longer in it), and the
+     * work below allocates: its stack is made at a safe point (call_ensure), and frame_setup
+     * builds the rest-parameter array outright. Collecting here frees the fiber whose
      * stack frame_setup is in the middle of filling in — `async function
      * f(...args) {}` was enough to turn that into a use-after-free.
      */
     JsValue fb_val = js_value_from_cell(fc);
     js_gc_protect(vm, &fb_val);
     JsFiber *result = NULL;
-    if (!stack_ensure(vm, fb, (uint32_t)(2 + argc) + cl->fn->n_locals +
-                                  cl->fn->max_stack + 8)) {
+    bool room = call_ensure(vm, fb, need);
+    if (keep) {
+        js_gc_unprotect(vm, &this_val);
+        js_gc_unprotect(vm, &cl_val);
+    }
+    if (!room) {
         *err = "out of memory";
         goto done;
     }
-    fb->stack[0] = js_value_from_cell(&cl->gc);
+    fb->stack[0] = cl_val;
     fb->stack[1] = this_val;
     for (int i = 0; i < argc; i++)
         fb->stack[2 + i] = args[i];
@@ -4844,7 +4898,7 @@ bool js_construct(JsContext *ctx, JsValue fn, const JsValue *args, int argc, JsV
         uint32_t extra = b->elem_count - 2;
         if (extra) {
             JsValue *na = (uint32_t)argc + extra > JS_MAX_CALL_ARGS ? NULL
-                          : js_realloc_raw(vm, NULL, 0, ((size_t)argc + extra) * sizeof(JsValue));
+                          : js_realloc_safe(vm, NULL, 0, ((size_t)argc + extra) * sizeof(JsValue)); /* a GC safe point */
             if (!na) {
                 *result = (uint32_t)argc + extra > JS_MAX_CALL_ARGS
                               ? js_error_from_ascii(ctx, "RangeError: too many function arguments")
@@ -5489,7 +5543,7 @@ static const char NO_ELEMENT_ACCESSOR[] = "TypeError: Cannot redefine property: 
 
 /* Writes VAL with ATTRS as KEY (interned) in O's map, marking O when the attributes need it */
 static bool map_put(JsContext *ctx, JsObject *o, JsString *k, JsValue val, uint8_t attrs) {
-    if (!js_map_set(ctx->vm, &o->props, k, val))
+    if (!js_map_set_safe(ctx->vm, &o->props, k, val)) /* a safe point: O is the caller's, rooted */
         return false;
     js_map_put_attrs(&o->props, k, attrs);
     if ((attrs & (JS_ATTR_READONLY | JS_ATTR_FIXED)) || js_is_accessor(val))
@@ -5594,7 +5648,7 @@ bool js_define_own_property(JsContext *ctx, JsValue v, JsValue key, const JsProp
         /* a function's name or length moves among its own properties, where it shadows the one
          * it has by nature; a builtin's static likewise */
         JsObject *o = kind == OWN_MAP ? mo : own_map_object(ctx, v, true);
-        k = to_prop_key(ctx, key);
+        k = to_prop_key_set(ctx, key);
         if (js_is_accessor(nv) && o == ctx->globals)
             na |= JS_ATTR_READONLY; /* so that SET_GLOBAL, which writes what is writable, asks */
         ok = o && k && map_put(ctx, o, k, nv, na & (JS_ATTR_HIDDEN | JS_ATTR_READONLY | JS_ATTR_FIXED));

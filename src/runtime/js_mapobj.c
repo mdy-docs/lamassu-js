@@ -21,16 +21,9 @@ static int64_t mapobj_find(const JsMapObj *m, JsValue key) {
     return js_valindex_find(m->index, m->index_cap, m->keys, key);
 }
 
-/* Existing key: value updated in place, insertion order unchanged (matches
- * spec). New key: appended to the ordered arrays and recorded in the index. */
-static bool mapobj_set(JsVm *vm, JsMapObj *m, JsValue key, JsValue value) {
-    js_work(256); /* hashing and probing, about 80 ns (lamassu_internal.h) */
-    key = js_normalize_map_key(key); /* store +0, never -0 */
-    int64_t idx = mapobj_find(m, key);
-    if (idx >= 0) {
-        m->values[(uint32_t)idx] = value;
-        return true;
-    }
+/* A new key: appended to the ordered arrays and recorded in the index. False with the map as it
+ * was (but for the room it found) when a block is refused. */
+static bool mapobj_append(JsVm *vm, JsMapObj *m, JsValue key, JsValue value) {
     if (!js_valindex_reserve(vm, &m->keys, &m->cap, m->used + 1) ||
         !js_valindex_reserve(vm, &m->values, &m->vcap, m->used + 1))
         return false;
@@ -44,6 +37,35 @@ static bool mapobj_set(JsVm *vm, JsMapObj *m, JsValue key, JsValue value) {
         return false;
     }
     return true;
+}
+
+/* Existing key: value updated in place, insertion order unchanged (matches
+ * spec). New key: appended, which is a GC safe point (js_gc_safe_point): the map, the key and
+ * the value are kept here, and everything else the caller holds is rooted. */
+static bool mapobj_set(JsVm *vm, JsMapObj *m, JsValue key, JsValue value) {
+    js_work(256); /* hashing and probing, about 80 ns (lamassu_internal.h) */
+    key = js_normalize_map_key(key); /* store +0, never -0 */
+    int64_t idx = mapobj_find(m, key);
+    if (idx >= 0) {
+        m->values[(uint32_t)idx] = value;
+        return true;
+    }
+    bool ok = !vm->gc_stress && mapobj_append(vm, m, key, value);
+    if (ok || (!vm->gc_stress && !vm->gc_wanted))
+        return ok; /* done, or refused and not by the heap limit */
+    JsValue mv = js_value_from_cell(&m->obj.gc);
+    js_gc_protect(vm, &mv);
+    js_gc_protect(vm, &key);
+    js_gc_protect(vm, &value);
+    js_gc_safe_point(vm);
+    if (vm->gc_stress)
+        ok = mapobj_append(vm, m, key, value);
+    if (!ok && js_gc_make_room(vm) && !(ok = mapobj_append(vm, m, key, value)))
+        js_gc_no_room(vm);
+    js_gc_unprotect(vm, &value);
+    js_gc_unprotect(vm, &key);
+    js_gc_unprotect(vm, &mv);
+    return ok;
 }
 
 /* The entry leaves the index and its position becomes a tombstone, so that the order and the
@@ -309,7 +331,8 @@ static bool group_add_key(JsContext *ctx, JsValue groups, JsValue key, JsValue v
             return false;
         idx = (int64_t)m->used - 1;
     }
-    return js_array_append(ctx->vm, js_value_object(m->values[(uint32_t)idx]), value);
+    /* a GC safe point, as mapobj_set above: VALUE and the groups are the caller's, rooted */
+    return js_array_append_safe(ctx->vm, js_value_object(m->values[(uint32_t)idx]), value);
 }
 
 /* Map.groupBy(items, callback): a Map of arrays, one per key */
