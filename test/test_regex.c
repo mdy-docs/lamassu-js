@@ -119,6 +119,23 @@ static void err(const char *src, const char *prefix) {
     free(out);
 }
 
+/* expects SRC to stop for want of memory. What is thrown then is an Error, or the VM's one string
+ * for it where there is no room for the Error either (lamassu.h, JsErrorCause): which of the two
+ * is where the limit fell, to within a chunk of small blocks, and that is the pointer's size and
+ * the C library's malloc as much as the script. (The check that uses this stood on the Error, and
+ * met the string on wasm32 under wasi.) */
+static void err_oom(const char *src) {
+    bool ok;
+    char *out = run(src, false, &ok);
+    checks_run++;
+    if (ok || (strcmp(out, "Error: out of memory") != 0 && strcmp(out, "out of memory") != 0)) {
+        checks_failed++;
+        fprintf(stderr, "FAIL %s\n  expected: out of memory (the Error or the string)\n"
+                        "  actual:   %s%s\n", src, out, ok ? " (no error)" : "");
+    }
+    free(out);
+}
+
 static void test_literal_and_props(void) {
     eq("/ab+c/.source;", "ab+c");
     eq("/ab/gi.flags;", "gi");
@@ -373,8 +390,7 @@ static void test_lifecycle(void) {
        "let n = 0; for (let i = 0; i < 20000; i += 997) if (a[i].test('ax' + i)) n++;"
        "a.length + '|' + n;", "20000|21");
     run_heap_limit = 8u << 20;
-    err("const a = []; for (;;) { const r = RegExp('x' + a.length); r.test('x'); a.push(r); }",
-        "Error: out of memory");
+    err_oom("const a = []; for (;;) { const r = RegExp('x' + a.length); r.test('x'); a.push(r); }");
     eq("const a = []; let n = 0;"
        "try { for (;;) { const r = RegExp('(?<k>[a-f]+)' + a.length); r.test('abc' + a.length); a.push(r); } }"
        "catch (e) { n = a.length; a.length = 0; }"
