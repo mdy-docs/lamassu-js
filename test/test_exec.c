@@ -720,6 +720,65 @@ static void test_closures(void) {
     expect_result("let o = {v: 5, f() { let g = () => this.v; return g(); }}; o.f();", "5");
 }
 
+/* A jump out of blocks (break, continue, a throw to a handler in the same function, a break or a
+ * return through a finally) closes what closures took from them before their slots are used
+ * again, and every way out of a block lets go of what its bindings held */
+static void test_dead_slots(void) {
+    expect_result("let f; for (;;) { let x = 1; f = () => x; break; } { let y = 2; } f();", "1");
+    expect_result("let g; try { let z = 3; g = () => z; throw 0; } catch (e) {} { let w = 4; } g();", "3");
+    expect_result("let h; lab: { let q = 5; h = () => q; break lab; } { let r = 6; } h();", "5");
+    expect_result("const fs = []; for (let i = 0; i < 3; i++) { { let x = i * 10; fs.push(() => x);"
+                  " if (i < 2) continue; } } fs.map(f => f()).join();", "0,10,20");
+    expect_result("const gs = []; let j = 0; while (j < 3) { j++; { let y = j; gs.push(() => y); continue; } }"
+                  " gs.map(f => f()).join();", "1,2,3");
+    expect_result("let h; for (;;) { try { let z = 1; h = () => z; break; } finally { let w = 2; w; } } h();", "1");
+    expect_result("function r() { let k; try { let a = 3; k = () => a; return k; } finally { let b = 4; b; } }"
+                  " r()();", "3");
+    expect_result("let m; outer: for (let i = 0; i < 2; i++) { for (const q of [5, 6]) { let v = q + i;"
+                  " m = () => v; break outer; } } { let n1 = 0, n2 = 0, n3 = 0; n1 + n2 + n3; } m();", "5");
+    expect_result("let c; try { try { let e1 = 7; c = () => e1; throw 1; } catch (e) { let p = 8; throw 2; } }"
+                  " catch (e) { let s = 9; s; } c();", "7");
+    expect_result("let c; switch (1) { case 1: { let sv = 11; c = () => sv; break; } } { let a1 = 12; a1; } c();",
+                  "11");
+    expect_result("const ks = []; for (const o of [1, 2, 3]) { const t = o; ks.push(() => t + o);"
+                  " if (o === 2) continue; } ks.map(f => f()).join();", "2,4,6");
+
+    /* what a dead binding held is freed: N is 60% of what the heap holds, so a second MAKE
+     * succeeds only if the first was let go of */
+    static const char prelude[] =
+        "function cap() { const a = []; try { for (;;) a.push([a.length]); } catch (e) { return a.length; } }"
+        " const n = cap() * 0.6;"
+        " function make() { const a = []; while (a.length < n) a.push([a.length]); return a; } let kept; ";
+    static const char *const exits[] = {
+        "{ const big = make(); }",
+        "try { throw make(); } catch (e) {}",
+        "try { { const big = make(); throw 0; } } catch {}",
+        "for (;;) { { const big = make(); break; } }",
+        "for (let k = 0; k < 1; k++) { const big = make(); }",
+        "for (let k = 0; k < 1; k++) { { const big = make(); continue; } }",
+        "for (;;) { try { const big = make(); break; } finally { const k2 = make(); } }",
+        "function f() { try { const big = make(); return 1; } finally { const k2 = make(); } } f();",
+        "out: { const big = make(); break out; }",
+        "switch (1) { case 1: { const big = make(); break; } }",
+        "for (const x of [1]) { const big = make(); }",
+        "while (!kept) { const big = make(); kept = 1; }",
+    };
+    for (size_t i = 0; i < sizeof exits / sizeof *exits; i++) {
+        char src[1024];
+        snprintf(src, sizeof src, "%s%s kept = make(); 'freed';", prelude, exits[i]);
+        RunOpts opts = {0};
+        opts.cfg.heap_limit = 2u * 1024 * 1024;
+        char *out;
+        RunStatus st = run_src_opts(src, &opts, &out);
+        checks_run++;
+        if (st != RUN_OK || strcmp(out, "freed") != 0) {
+            checks_failed++;
+            fprintf(stderr, "FAIL dead binding kept\n  exit: %s\n  got(%d): %s\n", exits[i], (int)st, out);
+        }
+        free(out);
+    }
+}
+
 static void test_exceptions(void) {
     expect_result("let r; try { throw 'x'; } catch (e) { r = 'caught ' + e; } r;", "caught x");
     expect_result("let r = 0; try { r = 1; } catch { r = 2; } r;", "1");
@@ -2032,6 +2091,7 @@ int main(void) {
     test_real_prototypes();
     test_long_prototype_chains();
     test_closures();
+    test_dead_slots();
     test_fused_ops();
     test_exceptions();
     test_fuel();

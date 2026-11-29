@@ -22,6 +22,16 @@
  * needed. try/finally lowers finally to a GOSUB subroutine that every exit
  * path (normal, exception, break/continue/return) routes through.
  *
+ * A block's slots are taken again by the next block, so leaving one does two
+ * things: its captured locals' upvalues are closed (they still hold their
+ * values) and its slots are set to undefined (so a frame that goes on does not
+ * keep alive what they held). The end of a block does both for its own; a jump
+ * that skips the ends of blocks (break, a throw to a handler in this function,
+ * a break or return through a finally) has them done where it lands, for every
+ * slot the statement it leaves used (JsRegion). A continue closes, and the
+ * loop clears its slots once when it ends. A loop's body is not cleared each
+ * time round, nor a function's or module's body that returns next.
+ *
  * What an exit has to undo is kept on one stack of cleanups, innermost last: a
  * try's handlers that are installed (TRY_POP each, then GOSUB its finally if it
  * has one) and a for-of's iterator (TRY_POP the handler that closes it on a
@@ -46,6 +56,15 @@ typedef struct JsPatchList {
     uint32_t count, cap;
 } JsPatchList;
 
+/* The slots a statement used and whether a closure captured one in it: where it can be left with
+ * a jump (break, a throw to a handler), the landing closes their upvalues and clears them, since
+ * the blocks inside that the jump skipped did neither (region_begin, region_exit) */
+typedef struct JsRegion {
+    uint16_t floor;    /* slot_count where it begins */
+    uint16_t hw_saved; /* the enclosing statement's slot_hw */
+    uint32_t captures; /* JsFuncState.captures where it begins */
+} JsRegion;
+
 typedef struct JsLoopInfo {
     const JsAstNode *labels;   /* the outermost of the statement's nlabels JS_AST_LABELED nodes */
     uint32_t nlabels;          /* (`a: b: for` is one loop with two labels) */
@@ -58,6 +77,7 @@ typedef struct JsLoopInfo {
     int cleanup_floor;         /* cleanup-stack height at entry: what break unwinds to */
     int continue_floor;        /* what continue unwinds to (a for-of's iterator stays open) */
     int loopvar_slot;          /* -1, else slot floor to close per iteration */
+    JsRegion region;           /* its slots: a break lands where they are closed and cleared */
 } JsLoopInfo;
 
 enum { CLEANUP_TRY, CLEANUP_ITER };
@@ -107,6 +127,8 @@ typedef struct JsFuncState {
     JsLocalVar *locals;
     uint32_t local_count, local_cap;
     uint16_t slot_count, slot_max;
+    uint16_t slot_hw;  /* the most slots in use since the innermost region began */
+    uint32_t captures; /* how many times a closure captured a local of this function */
     int scratch_slot;
     int depth, max_depth;
     JsLoopInfo loops[JS_MAX_LOOPS];
@@ -1103,8 +1125,26 @@ static JsScopeMark scope_enter(JsCompiler *cx) {
     return m;
 }
 
-/* Emits CLOSE_UPVALS if any local being discarded was captured. */
-static bool scope_leave(JsCompiler *cx, JsScopeMark m) {
+/* Sets slots FROM up to TO to undefined: one UNDEFINED, a SET_LOCAL each, the last fused with
+ * the POP */
+static bool emit_clear_slots(JsCompiler *cx, uint16_t from, uint16_t to) {
+    if (from >= to)
+        return true;
+    if (!emit_op(cx, JS_OP_UNDEFINED, +1))
+        return false;
+    for (uint16_t s = from; s < to; s++)
+        if (!emit_op_u16(cx, JS_OP_SET_LOCAL, s, 0))
+            return false;
+    return emit_op(cx, JS_OP_POP, -1);
+}
+
+/* Emits CLOSE_UPVALS if any local being discarded was captured; then, with CLEAR, sets the
+ * scope's slots to undefined, so that what they held is not kept alive by a frame that goes on
+ * (the next scope to take a slot is not there yet, and maybe never). A scope left by a jump is
+ * cleared where the jump lands: see JsRegion. Without CLEAR: a function's or a module's body,
+ * which returns next, and a loop's body, cleared once when the loop ends rather than each time
+ * round. */
+static bool scope_leave_ex(JsCompiler *cx, JsScopeMark m, bool clear) {
     JsFuncState *fs = cx->cur;
     fs->scope_depth--;
     bool captured = false;
@@ -1114,6 +1154,7 @@ static bool scope_leave(JsCompiler *cx, JsScopeMark m) {
             break;
         }
     }
+    uint16_t used = fs->slot_count;
     fs->local_count = m.local_count;
     fs->slot_count = m.slot_count;
     /* The function-wide scratch slot is allocated on demand via slot_count++.
@@ -1122,9 +1163,35 @@ static bool scope_leave(JsCompiler *cx, JsScopeMark m) {
      * cache and let the next scratch use re-allocate above the live locals. */
     if (fs->scratch_slot >= (int)m.slot_count)
         fs->scratch_slot = -1;
-    if (captured)
-        return emit_op_u16(cx, JS_OP_CLOSE_UPVALS, m.slot_count, 0);
-    return true;
+    if (captured && !emit_op_u16(cx, JS_OP_CLOSE_UPVALS, m.slot_count, 0))
+        return false;
+    return !clear || emit_clear_slots(cx, m.slot_count, used);
+}
+
+static bool scope_leave(JsCompiler *cx, JsScopeMark m) {
+    return scope_leave_ex(cx, m, true);
+}
+
+static JsRegion region_begin(JsFuncState *fs) {
+    JsRegion r = {fs->slot_count, fs->slot_hw, fs->captures};
+    fs->slot_hw = fs->slot_count;
+    return r;
+}
+
+/* The end of R's code: the most slots it used */
+static uint16_t region_end(JsFuncState *fs, JsRegion r) {
+    uint16_t hw = fs->slot_hw;
+    if (r.hw_saved > hw)
+        fs->slot_hw = r.hw_saved;
+    return hw;
+}
+
+/* Where a jump out of R lands (and its own end, where this does nothing it needs): the upvalues
+ * of its slots are closed while they still hold their values, then the slots are cleared */
+static bool region_exit(JsCompiler *cx, JsRegion r, uint16_t hw) {
+    if (cx->cur->captures != r.captures && !emit_op_u16(cx, JS_OP_CLOSE_UPVALS, r.floor, 0))
+        return false;
+    return emit_clear_slots(cx, r.floor, hw);
 }
 
 /* REPL top-level scope: declarations here become persistent globals. */
@@ -1182,6 +1249,8 @@ static bool declare_local(JsCompiler *cx, const uint16_t *name, uint32_t len,
     v->pos = pos;
     if (fs->slot_count > fs->slot_max)
         fs->slot_max = fs->slot_count;
+    if (fs->slot_count > fs->slot_hw)
+        fs->slot_hw = fs->slot_count;
     if (slot_out)
         *slot_out = v->slot;
     return true;
@@ -1195,6 +1264,8 @@ static bool get_scratch(JsCompiler *cx, uint16_t *slot) {
         fs->scratch_slot = fs->slot_count++;
         if (fs->slot_count > fs->slot_max)
             fs->slot_max = fs->slot_count;
+        if (fs->slot_count > fs->slot_hw)
+            fs->slot_hw = fs->slot_count;
     }
     *slot = (uint16_t)fs->scratch_slot;
     return true;
@@ -1243,6 +1314,7 @@ static int resolve_upvalue(JsCompiler *cx, JsFuncState *fs, const uint16_t *name
     int local = resolve_local_in(fs->parent, name, len);
     if (local >= 0) {
         fs->parent->locals[local].captured = true;
+        fs->parent->captures++;
         *is_const_out = fs->parent->locals[local].is_const;
         return upval_add(cx, fs, fs->parent->locals[local].slot, true, name, len,
                          *is_const_out);
@@ -1384,6 +1456,7 @@ static JsLoopInfo *loop_push(JsCompiler *cx, bool is_loop, const JsAstNode *labe
     l->cleanup_floor = fs->cleanup_count;
     l->continue_floor = fs->cleanup_count;
     l->loopvar_slot = -1;
+    l->region = region_begin(fs);
     return l;
 }
 
@@ -1402,10 +1475,11 @@ static bool patch_list_add(JsCompiler *cx, JsPatchList *pl, uint32_t off) {
     return true;
 }
 
-static void loop_pop_patch_breaks(JsCompiler *cx, JsLoopInfo *l) {
+static bool loop_pop_patch_breaks(JsCompiler *cx, JsLoopInfo *l) {
     for (uint32_t i = 0; i < l->breaks.count; i++)
         patch_here(cx, l->breaks.offs[i]);
     cx->cur->loop_count--;
+    return region_exit(cx, l->region, region_end(cx->cur, l->region));
 }
 
 static bool loop_has_label(const JsLoopInfo *l, const uint16_t *label, uint32_t len) {
@@ -3151,7 +3225,7 @@ static bool bind_params_inner(JsCompiler *cx, const JsAstNode *fnode, uint16_t *
     return true;
 }
 
-static bool compile_block_stmts(JsCompiler *cx, JsAstNode *const *stmts, uint32_t count);
+static bool compile_block_stmts(JsCompiler *cx, JsAstNode *const *stmts, uint32_t count, bool clear);
 
 /* V8's NamedEvaluation: `const f = () => {}`, `f = function () {}`, `{ f: () => {} }`, a default
  * `f = () => {}` and `export default () => {}` name the function f (or default). Anything else
@@ -3247,7 +3321,7 @@ static bool compile_function_as(JsCompiler *cx, const JsAstNode *fnode, const ui
         if (fnode->flags & JS_F_EXPR_BODY) { /* arrow with expression body */
             ok = compile_expr(cx, fnode->a) && emit_op(cx, JS_OP_RETURN, -1);
         } else {
-            ok = compile_block_stmts(cx, fnode->a->items, fnode->a->count);
+            ok = compile_block_stmts(cx, fnode->a->items, fnode->a->count, false);
             if (ok)
                 ok = emit_op(cx, JS_OP_UNDEFINED, +1) && emit_op(cx, JS_OP_RETURN, -1);
         }
@@ -3376,7 +3450,7 @@ static bool hoist_functions(JsCompiler *cx, JsAstNode *const *stmts, uint32_t co
     return true;
 }
 
-static bool compile_block_stmts(JsCompiler *cx, JsAstNode *const *stmts, uint32_t count) {
+static bool compile_block_stmts(JsCompiler *cx, JsAstNode *const *stmts, uint32_t count, bool clear) {
     JsScopeMark m = scope_enter(cx);
     if (!prescan_declarations(cx, stmts, count, m.local_count))
         return false;
@@ -3386,10 +3460,13 @@ static bool compile_block_stmts(JsCompiler *cx, JsAstNode *const *stmts, uint32_
         if (!compile_stmt(cx, stmts[i]))
             return false;
     }
-    return scope_leave(cx, m);
+    return scope_leave_ex(cx, m, clear);
 }
 
+/* A block body's slots are cleared when the loop ends (loop_pop_patch_breaks), not each time */
 static bool compile_loop_body(JsCompiler *cx, const JsAstNode *body) {
+    if (body->kind == JS_AST_BLOCK)
+        return compile_block_stmts(cx, body->items, body->count, false);
     return compile_stmt(cx, body);
 }
 
@@ -3442,7 +3519,7 @@ static bool compile_for_of(JsCompiler *cx, const JsAstNode *n, const JsAstNode *
     }
     if (!compile_loop_body(cx, n->c))
         return false;
-    if (!scope_leave(cx, body_scope))
+    if (!scope_leave_ex(cx, body_scope, false))
         return false;
     if (!emit_jump_to(cx, JS_OP_JUMP, 0, top))
         return false;
@@ -3459,7 +3536,8 @@ static bool compile_for_of(JsCompiler *cx, const JsAstNode *n, const JsAstNode *
         return false;
     set_depth(cx, loop->entry_depth);
     patch_here(cx, end);
-    loop_pop_patch_breaks(cx, loop);
+    if (!loop_pop_patch_breaks(cx, loop))
+        return false;
     return scope_leave(cx, m);
 }
 
@@ -3538,7 +3616,8 @@ static bool compile_for(JsCompiler *cx, const JsAstNode *n, const JsAstNode *lab
         return false;
     if (has_test)
         patch_here(cx, exit);
-    loop_pop_patch_breaks(cx, loop);
+    if (!loop_pop_patch_breaks(cx, loop))
+        return false;
     return scope_leave(cx, m);
 }
 
@@ -3568,7 +3647,8 @@ static bool compile_while(JsCompiler *cx, const JsAstNode *n, bool is_do,
             return false;
         patch_here(cx, exit);
     }
-    loop_pop_patch_breaks(cx, loop);
+    if (!loop_pop_patch_breaks(cx, loop))
+        return false;
     return true;
 }
 
@@ -3628,7 +3708,8 @@ static bool compile_switch(JsCompiler *cx, const JsAstNode *n) {
     }
     if (default_idx < 0)
         patch_here(cx, no_match);
-    loop_pop_patch_breaks(cx, sw);
+    if (!loop_pop_patch_breaks(cx, sw))
+        return false;
     return scope_leave(cx, m);
 }
 
@@ -3655,8 +3736,10 @@ static bool compile_try(JsCompiler *cx, const JsAstNode *n) {
     }
     if (!emit_jump(cx, JS_OP_TRY_PUSH, 0, &handler_patch))
         return false;
+    JsRegion tr = region_begin(fs);
     if (!compile_stmt(cx, n->a)) /* try block */
         return false;
+    uint16_t try_hw = region_end(fs, tr), catch_hw = 0;
     if (!emit_cleanups(cx, ci, false)) /* TRY_POP, and the finally */
         return false;
     uint32_t end_normal;
@@ -3666,6 +3749,8 @@ static bool compile_try(JsCompiler *cx, const JsAstNode *n) {
     /* Handler: thrown value on stack; the unwinder has popped the handler. */
     set_depth(cx, start_depth + 1);
     patch_here(cx, handler_patch);
+    if (!region_exit(cx, tr, try_hw)) /* a throw left the try block's scopes behind */
+        return false;
 
     JsPatchList catch_ends = {0};
     if (has_catch) {
@@ -3675,6 +3760,7 @@ static bool compile_try(JsCompiler *cx, const JsAstNode *n) {
             fs->cleanups[ci].handlers = 1;
         else
             fs->cleanup_count = ci;
+        JsRegion cr = region_begin(fs);
         JsScopeMark cm = scope_enter(cx);
         if (n->b) { /* catch binding */
             if (!pattern_declare(cx, n->b, false, cm.local_count, false) ||
@@ -3695,6 +3781,7 @@ static bool compile_try(JsCompiler *cx, const JsAstNode *n) {
         }
         if (!scope_leave(cx, cm))
             return false;
+        catch_hw = region_end(fs, cr);
         if (has_finally && !emit_cleanups(cx, ci, false))
             return false;
         uint32_t ce;
@@ -3705,6 +3792,8 @@ static bool compile_try(JsCompiler *cx, const JsAstNode *n) {
             /* exception during catch: run finally, rethrow */
             set_depth(cx, start_depth + 1);
             patch_here(cx, catch_handler);
+            if (!region_exit(cx, cr, catch_hw))
+                return false;
         }
     }
 
@@ -3721,6 +3810,9 @@ static bool compile_try(JsCompiler *cx, const JsAstNode *n) {
         for (uint32_t i = 0; i < gosubs.count; i++)
             patch_at(cx, gosubs.offs[i], body);
         set_depth(cx, start_depth + 2); /* [pending, return address], whichever way it is entered */
+        /* a break or a return runs it with the try or catch block's scopes left behind */
+        if (!region_exit(cx, tr, try_hw > catch_hw ? try_hw : catch_hw))
+            return false;
         if (!compile_stmt(cx, n->d) || !emit_op(cx, JS_OP_RET_SUB, -1))
             return false;
     }
@@ -3756,7 +3848,8 @@ static bool compile_stmt_labeled(JsCompiler *cx, const JsAstNode *n) {
         l->is_label_only = true;
         if (!compile_stmt(cx, body))
             return false;
-        loop_pop_patch_breaks(cx, l);
+        if (!loop_pop_patch_breaks(cx, l))
+            return false;
         return true;
     }
     }
@@ -3768,7 +3861,7 @@ static bool compile_stmt(JsCompiler *cx, const JsAstNode *n) {
     case JS_AST_FUNC_DECL: /* hoisted at block entry */
         return true;
     case JS_AST_BLOCK:
-        return compile_block_stmts(cx, n->items, n->count);
+        return compile_block_stmts(cx, n->items, n->count, true);
     case JS_AST_EXPR_STMT:
         stmt_pos(cx, n->pos);
         if (!cx->cur->is_module)
@@ -3829,18 +3922,24 @@ static bool compile_stmt(JsCompiler *cx, const JsAstNode *n) {
                 return false;
             return patch_list_add(cx, &l->breaks, patch);
         }
-        if (l->continue_target != 0xFFFFFFFF) {
-            /* A direct-jump continue (for-of/for-in) bypasses the body scope's
+        /* the blocks this continue leaves are not left again: a local a closure took in one
+         * (in this time round or one before) is closed here, or the next time round would
+         * share it. Their slots are cleared when the loop ends */
+        if (cx->cur->captures != l->region.captures) {
+            if (!emit_op_u16(cx, JS_OP_CLOSE_UPVALS, l->region.floor, 0))
+                return false;
+        } else if (l->continue_target != 0xFFFFFFFF && l->loopvar_slot >= 0) {
+            /* A direct-jump continue (for-of) bypasses the body scope's
              * scope_leave, which is where the per-iteration loop binding is
              * closed. Close it here too, or a closure captured before the
              * continue would share the next iteration's binding. (do/while set
              * a continue_target but have no per-iteration binding, so their
              * loopvar_slot is -1 and this is skipped.) */
-            if (l->loopvar_slot >= 0 &&
-                !emit_op_u16(cx, JS_OP_CLOSE_UPVALS, (uint16_t)l->loopvar_slot, 0))
+            if (!emit_op_u16(cx, JS_OP_CLOSE_UPVALS, (uint16_t)l->loopvar_slot, 0))
                 return false;
-            return emit_jump_to(cx, JS_OP_JUMP, 0, l->continue_target);
         }
+        if (l->continue_target != 0xFFFFFFFF)
+            return emit_jump_to(cx, JS_OP_JUMP, 0, l->continue_target);
         uint32_t patch;
         if (!emit_jump(cx, JS_OP_JUMP, 0, &patch))
             return false;
@@ -3940,7 +4039,7 @@ JsFunctionCell *js_compile_ast(JsContext *ctx, const JsAstNode *module, bool rep
     if (cx.src && cx.src_len)
         fn->source = js_string_cell_new(vm, cx.src, cx.src_len);
 
-    bool ok = compile_block_stmts(&cx, module->items, module->count);
+    bool ok = compile_block_stmts(&cx, module->items, module->count, false);
     if (ok)
         ok = emit_op_u16(&cx, JS_OP_GET_LOCAL, JS_COMPLETION_SLOT, +1) &&
              emit_op(&cx, JS_OP_RETURN, -1);
@@ -4543,7 +4642,7 @@ JsFunctionCell *js_compile_module_body(JsContext *ctx, const JsAstNode *module,
              emit_op(&cx, JS_OP_MODULE_READY, 0);
         for (uint32_t i = 0; ok && i < module->count; i++)
             ok = compile_stmt(&cx, module->items[i]);
-        ok = ok && scope_leave(&cx, m);
+        ok = ok && scope_leave_ex(&cx, m, false);
     }
     /* an entry that runs off its end returned undefined, not its last expression */
     if (ok)
