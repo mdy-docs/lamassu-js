@@ -19,6 +19,14 @@
 #include "lamassu.h"
 #include "lamassu_compile.h"
 #include "lamassu_internal.h"
+/* The pool itself, for what a block's page and chunk say (test_runs): a second copy of its static
+ * functions, its one exported function renamed out of the library's way */
+#define js_pool_trim test_pool_trim
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "js_pool.h"
+#pragma GCC diagnostic pop
+#undef js_pool_trim
 
 static int checks_run;
 static int checks_failed;
@@ -160,6 +168,7 @@ static void test_blocks(size_t lead) {
     if (!vm)
         return;
     size_t held0 = js_vm_held_bytes(vm), asked0 = js_vm_allocated_bytes(vm);
+    size_t index0 = vm->pool_index_cap * sizeof *vm->pool_index;
     CHECK(held0 == h.live);
     CHECK(asked0 <= held0);
 
@@ -185,7 +194,7 @@ static void test_blocks(size_t lead) {
     CHECK(whole);
     CHECK(js_vm_allocated_bytes(vm) == asked0 + asked);
     CHECK(js_vm_held_bytes(vm) == h.live);
-    CHECK(h.smallest > JS_POOL_MAX); /* the host is asked for the VM, chunks and large blocks */
+    CHECK(h.smallest > JS_POOL_MAX); /* the host is asked for the VM, chunks, their index and large blocks */
 
     /* A block grows in place while its class holds it, and moves with its contents after */
     unsigned char *p = blk[17][0];
@@ -229,7 +238,10 @@ static void test_blocks(size_t lead) {
     js_gc_collect(vm);
     CHECK(js_vm_held_bytes(vm) == h.live);
 #if !JS_ASAN
-    CHECK(js_vm_held_bytes(vm) == held0);
+    /* and the index of chunks keeps the size it grew to */
+    CHECK(js_vm_held_bytes(vm) == held0 - index0 + vm->pool_index_cap * sizeof *vm->pool_index);
+#else
+    (void)index0;
 #endif
     js_vm_free(vm);
     host_done(&h);
@@ -348,6 +360,174 @@ static void test_limit(size_t lead) {
     CHECK(h.worst <= limit);
     js_vm_free(vm);
     host_done(&h);
+}
+
+/* ---- runs and placement ---- */
+
+#if !JS_ASAN
+/* How many of N blocks at V are in chunk CH */
+static size_t in_chunk(unsigned char **v, size_t n, const JsPoolChunk *ch) {
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++)
+        if (v[i] && pool_page_of(v[i])->chunk == ch)
+            k++;
+    return k;
+}
+#endif
+
+/*
+ * A block of a few pages that fits them well is a run of empty pages: no host memory, and it
+ * grows, shrinks and leaves where it is. Small blocks fill a chunk already in use before an empty
+ * one. Under a heap limit the pages between blocks that live serve blocks larger than a small
+ * one: those that fit well, and those that do not once the host's memory is refused.
+ */
+static void test_runs(size_t lead) {
+    Host h;
+    JsVm *vm = host_vm(&h, lead, 0);
+    CHECK(vm != NULL);
+    if (!vm)
+        return;
+
+    /* a chunk of empty pages, from small blocks made and freed */
+    unsigned char **a;
+    size_t na = 0;
+    a = malloc(4096 * sizeof *a);
+    for (; na < 4096; na++)
+        a[na] = js_realloc_raw(vm, NULL, 0, 32);
+    for (size_t i = 0; i < na; i++)
+        js_realloc_raw(vm, a[i], 32, 0);
+    js_vm_free(vm); /* (the sanitizer keeps freed blocks for a while: a new VM instead) */
+    host_done(&h);
+    vm = host_vm(&h, lead, 0);
+    if (!vm) {
+        free(a);
+        return;
+    }
+    /* small blocks until a chunk in use has 8 empty pages in a row (wherever the VM's own blocks
+     * left the chunks, and whatever a pointer's size) */
+    for (na = 0; na < 4096 && !(vm->pool_bucket_bits >> 8); na++)
+        a[na] = js_realloc_raw(vm, NULL, 0, 32);
+    CHECK(vm->pool_bucket_bits >> 8);
+    size_t held = js_vm_held_bytes(vm);
+    unsigned char *r = js_realloc_raw(vm, NULL, 0, 4000);
+    CHECK(r && ((uintptr_t)r & 15) == 0);
+    bool run = r && pool_owns(vm, r);
+    CHECK(run);
+    CHECK(js_vm_held_bytes(vm) == held); /* no host memory */
+    if (run) {
+        memset(r, 0x61, 4000);
+        unsigned char *g = js_realloc_raw(vm, r, 4000, 6000); /* three pages: here or another run */
+        CHECK(g && holds(g, 0x61, 4000) && js_vm_held_bytes(vm) == held);
+        memset(g, 0x62, 6000);
+        r = js_realloc_raw(vm, g, 6000, 3000); /* in place, its last page given back */
+        CHECK(r == g && holds(r, 0x62, 3000) && js_vm_held_bytes(vm) == held);
+        r = js_realloc_raw(vm, r, 3000, 100); /* a small block now */
+        CHECK(r && holds(r, 0x62, 100) && pool_page_of(r)->cls != 0);
+        r = js_realloc_raw(vm, r, 100, 70000); /* larger than any run: the host's */
+        CHECK(r && holds(r, 0x62, 100) && !pool_owns(vm, r));
+        CHECK(js_vm_held_bytes(vm) == held + 70000);
+        js_realloc_raw(vm, r, 70000, 0);
+    } else if (r) {
+        js_realloc_raw(vm, r, 4000, 0);
+    }
+    CHECK(js_vm_held_bytes(vm) == h.live);
+
+    /* Placement: chunk X emptied, chunk Y half emptied; as many small blocks again as Y has room
+     * for all go to Y, and X stays empty */
+    for (size_t i = 0; i < na; i++)
+        js_realloc_raw(vm, a[i], 32, 0);
+    js_vm_free(vm);
+    host_done(&h);
+    vm = host_vm(&h, lead, 0);
+    if (!vm) {
+        free(a);
+        return;
+    }
+    for (na = 0; na < 4096; na++)
+        a[na] = js_realloc_raw(vm, NULL, 0, 32);
+    JsPoolChunk *x = pool_page_of(a[na - 1])->chunk, *y = pool_page_of(a[0])->chunk;
+    CHECK(x != y);
+    size_t freed = 0;
+    for (size_t i = 0; i < na; i++) {
+        JsPoolChunk *ch = pool_page_of(a[i])->chunk;
+        JsPoolPage *pg = pool_page_of(a[i]);
+        if (ch == x || (ch == y && pool_page_index(pg) % 2 == 0)) {
+            if (ch == y)
+                freed++;
+            js_realloc_raw(vm, a[i], 32, 0);
+            a[i] = NULL;
+        }
+    }
+#if !JS_ASAN
+    CHECK(x->empty == pool_all(x->pages));
+    unsigned char **b = malloc(freed * sizeof *b);
+    for (size_t i = 0; i < freed; i++)
+        b[i] = js_realloc_raw(vm, NULL, 0, 32);
+    CHECK(in_chunk(b, freed, y) == freed);
+    CHECK(x->empty == pool_all(x->pages));
+    for (size_t i = 0; i < freed; i++)
+        js_realloc_raw(vm, b[i], 32, 0);
+    free(b);
+#else
+    (void)freed;
+#endif
+    for (size_t i = 0; i < na; i++)
+        if (a[i])
+            js_realloc_raw(vm, a[i], 32, 0);
+    free(a);
+    js_vm_free(vm);
+    host_done(&h);
+
+    /* Under a limit: small blocks to the limit, one in 200 kept (about one in three pages), then blocks of 4000 bytes, and of 2500 (which fit two
+     * pages badly, so take them only when the host's memory is refused) */
+    vm = host_vm(&h, lead, 0);
+    if (!vm)
+        return;
+    size_t held0 = js_vm_held_bytes(vm);
+    js_vm_free(vm);
+    host_done(&h);
+    const size_t room = 600u * 1024;
+    const size_t limit = held0 + room;
+    static const size_t sizes[] = {4000, 2500};
+    for (size_t si = 0; si < 2; si++) {
+        vm = host_vm(&h, lead, limit);
+        if (!vm)
+            return;
+        size_t n = fill(vm, 32, &a);
+        for (size_t i = 0; i < n; i++)
+            if (i % 200) {
+                js_realloc_raw(vm, a[i], 32, 0);
+                a[i] = NULL;
+            }
+        pool_flush(vm); /* (what the sanitizer keeps from use, back now) */
+        /* what could go back to the host for them: the chunks with nothing kept (the small ones
+         * made near the limit can have none) */
+        size_t whole = 0;
+        for (uint32_t i = 0; i < vm->pool_index_n; i++)
+            if (vm->pool_index[i]->empty == pool_all(vm->pool_index[i]->pages))
+                whole += pool_chunk_bytes(vm->pool_index[i]->pages);
+        size_t size = sizes[si], made = 0;
+        unsigned char *m[1024];
+        while (made < 1024 && (m[made] = js_realloc_raw(vm, NULL, 0, size)) != NULL) {
+            memset(m[made], 0x40 + (int)(made & 15), size);
+            made++;
+        }
+        CHECK(made * size > whole + room / 4); /* the rest from pages between those kept */
+        CHECK(js_vm_held_bytes(vm) == h.live && h.worst <= limit);
+        bool whole_blocks = true;
+        for (size_t i = 0; i < made; i++) {
+            if (!holds(m[i], 0x40 + (int)(i & 15), size))
+                whole_blocks = false;
+            js_realloc_raw(vm, m[i], size, 0);
+        }
+        CHECK(whole_blocks);
+        for (size_t i = 0; i < n; i++)
+            if (a[i])
+                js_realloc_raw(vm, a[i], 32, 0);
+        free(a);
+        js_vm_free(vm);
+        host_done(&h);
+    }
 }
 
 /* ---- scripts ---- */
@@ -610,6 +790,7 @@ int main(void) {
     for (size_t i = 0; i < sizeof leads / sizeof leads[0]; i++) {
         test_blocks(leads[i]);
         test_limit(leads[i]);
+        test_runs(leads[i]);
     }
     test_release();
     test_every_limit();

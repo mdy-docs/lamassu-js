@@ -130,12 +130,16 @@ next safe point whatever the pacing says. Two things remain:
   gathers, a module's link pass) can be refused while garbage is uncollected,
   when what the operation asked for before it happened to fit. The script sees
   `Error: out of memory`, and finds the room there if it tries again.
-- Room freed in small blocks is room for small blocks. Blocks of up to 256
-  bytes come from 2 KB pages, taken from the host in chunks of 4 to 32, and a
-  chunk goes back only when every page in it is empty. A heap that was filled
-  with small objects and has dropped most of them, with the survivors
-  scattered among the chunks, has its free room in pages that serve small
-  blocks only, and a request for more than 256 bytes can be refused with most
+- Room freed in small blocks reaches a larger block only up to a chunk's
+  size. Blocks of up to 256 bytes come from 2 KB pages, taken from the host in
+  chunks of 4 to 32, and a chunk goes back only when every page in it is
+  empty. Pages are taken from chunks already in use before empty ones, so
+  that empty chunks stay empty and go back; and a block of a few pages (up to
+  64 KB) is served from empty pages next to each other in a chunk the
+  survivors still pin, when it fits them well or when the host's memory would
+  be refused. What is left: a heap that was filled with small objects and has
+  dropped most of them, with survivors in every chunk, can refuse a request
+  larger than a chunk (a string or an array's elements over 64 KB) with most
   of the limit unused. Collecting again does not help: nothing moves.
 
 The cost of the pacing is that a script working in the last of its heap

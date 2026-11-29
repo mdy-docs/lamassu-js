@@ -27,7 +27,7 @@ static void *realloc_impl(JsVm *vm, void *ptr, size_t old_size, size_t new_size,
                           bool limited) {
     if (new_size == 0) {
         if (ptr) {
-            pool_realloc(vm, ptr, old_size, 0);
+            pool_realloc(vm, ptr, old_size, 0, false);
             vm->bytes_live -= old_size;
         }
         return NULL;
@@ -71,14 +71,19 @@ static void *realloc_impl(JsVm *vm, void *ptr, size_t old_size, size_t new_size,
      * the mark stack grew during marking and so was never charged. Nothing
      * allocates during a collection any more (the mark stack is sized ahead of
      * it, and sweep only frees), so the exemption bought nothing but a hole. */
-    if (limited && vm->heap_limit && over_limit(vm, pool_need(vm, ptr, old_size, new_size))) {
+    bool tight = false;
+    if (limited && vm->heap_limit && over_limit(vm, pool_need(vm, ptr, old_size, new_size, false))) {
         pool_release(vm);
-        if (over_limit(vm, pool_need(vm, ptr, old_size, new_size))) {
-            vm->gc_wanted = true; /* the next safe point collects (js_gc_maybe) */
-            return NULL;
+        if (over_limit(vm, pool_need(vm, ptr, old_size, new_size, false))) {
+            /* no room for the host's memory: a run of empty pages, however well it fits (js_pool.h) */
+            tight = true;
+            if (over_limit(vm, pool_need(vm, ptr, old_size, new_size, true))) {
+                vm->gc_wanted = true; /* the next safe point collects (js_gc_maybe) */
+                return NULL;
+            }
         }
     }
-    void *p = pool_realloc(vm, ptr, old_size, new_size);
+    void *p = pool_realloc(vm, ptr, old_size, new_size, tight);
     if (p)
         vm->bytes_live = vm->bytes_live - old_size + new_size;
     if (p && limited && new_size > old_size) /* guest data: the allocation and what it holds (or,

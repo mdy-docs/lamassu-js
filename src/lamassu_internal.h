@@ -1081,9 +1081,14 @@ struct JsVm {
     size_t bytes_held; /* what the host allocator has handed out and not had back: the VM, the
                         * pool's chunks and every block larger than JS_POOL_MAX. heap_limit caps it */
     struct JsPoolPage *pool_avail[JS_POOL_CLASSES]; /* per class: pages with a block to give */
-    struct JsPoolPage *pool_empty;                  /* pages with no block in use: any class's */
-    struct JsPoolChunk *pool_chunks;                /* every chunk of pages had from the host */
-    uint32_t pool_pages;                            /* pages in those chunks */
+    /* chunks with an empty page and one in use, by their longest run of empty pages (1 to 32),
+     * and a bit for each run length that has one; chunks with every page empty */
+    struct JsPoolChunk *pool_bucket[33];
+    uint64_t pool_bucket_bits;
+    struct JsPoolChunk *pool_whole;
+    struct JsPoolChunk **pool_index; /* every chunk of pages had from the host, by address */
+    uint32_t pool_index_n, pool_index_cap;
+    uint32_t pool_pages; /* pages in those chunks */
 #if JS_ASAN
     void *pool_q_head, *pool_q_tail; /* freed blocks kept out of use for a while, oldest first */
     size_t pool_q_bytes;

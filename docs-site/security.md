@@ -282,13 +282,13 @@ better to plan around them than to be surprised:
   in V8, an error holds what its frames name (a refused `push`'s array, the
   closures on the stack) until its stack is read, so a script that holds it
   holds what filled its heap.
-- **Room freed in small blocks is room for small blocks.** Blocks of up to 256
-  bytes come from pages the engine takes from its allocator in chunks, and a
-  chunk goes back only when every page in it is empty. A heap that was filled
-  with small objects and has dropped most of them can refuse a larger request
-  (an array's elements, a long string) with most of the limit unused, because
-  the free pages sit in chunks the survivors still pin. Nothing moves, so
-  collecting again does not help.
+- **Room freed in small blocks reaches larger blocks only up to 64 KB.** Small
+  blocks come from pages the engine takes from its allocator in chunks, and a
+  chunk goes back only when every page in it is empty. The free pages in a
+  chunk the survivors still pin serve blocks of up to 64 KB, but a heap that
+  was filled with small objects and has dropped most of them can refuse a
+  larger request (an array's elements, a long string) with most of the limit
+  unused. Nothing moves, so collecting again does not help.
 - **A script working in the last of its heap collects every few allocations.**
   Each collection is charged to its fuel, so a budget stops it; a host that
   sets a heap limit and no fuel has no such stop, and should set both.
