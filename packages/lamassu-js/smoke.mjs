@@ -66,7 +66,13 @@ check("string bomb", await lam.eval("let s='x'; for(;;){ s = s + s; }"), has("ou
 lam.reset(); // the doubled string is a live REPL global
 check("string cap", await lam.eval("try { 'x'.repeat(2 ** 26 + 1); } catch (e) { e.message; }"), has("Invalid string length"), "string cap");
 check("ReDoS", await lam.eval("/(a+)+$/.test('a'.repeat(60)+'X');"), has("step budget"), "regex budget");
+// What stops the memory bomb must be the heap limit, so it runs on a budget well past what
+// filling 16 MB costs (about 20M fuel on 32-bit: near the limit the collector runs every few
+// cells, and each collection is charged what it marks). On the 20M of the checks above, which
+// limit it meets first turned on how many collections fell in the last few KB.
+lam.setLimits({ fuel: 200_000_000 });
 check("memory bomb", await lam.eval("let z=[]; for(;;) z.push({x:1});"), has("out of memory"), "heap cap");
+lam.setLimits({ fuel: 20_000_000 });
 // The memory bomb's array is a live REPL global, so the heap stays full until
 // that state is dropped — which is what reset is for.
 lam.reset();
