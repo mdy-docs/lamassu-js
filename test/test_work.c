@@ -368,6 +368,11 @@ static const Case cases[] = {
     {NUMS, "a.with(0, 1);", 300000},
     {NUMS, "a.reverse();", 300000},
     {NUMS, "a.fill(1);", 300000},
+    /* no holes: a length or an index past the end fills every slot up to it, into room the array
+     * already has as well (cut back to nothing, it keeps its block) */
+    {"let z;", "z = new Array($N);", 300000},
+    {NUMS, "a.length = 0; a.length = $N;", 300000},
+    {NUMS, "a.length = 0; a[$N - 1] = 0;", 300000},
     {NUMS, "a.copyWithin(1, 0);", 300000},
     {NUMS, "a.shift(); a.push(1);", 300000},
     {NUMS, "a.unshift(1); a.pop();", 300000},

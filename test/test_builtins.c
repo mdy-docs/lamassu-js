@@ -2834,12 +2834,19 @@ static void test_array_generic(void) {
     eq_s("const A = Array.prototype; [A.flatMap.call('ab', (x) => [x + x]), A.map.call('ab', (x) => x + x), A.filter.call('ab', (x) => x > 'a'), A.reduce.call('ab', (a, x) => a + x + x, ''), A.find.call('ab', (x) => x > 'a')].join('|');",
          "aa,bb|aa,bb|b|aabb|b");
     /* where the object model differs from V8's, and the page says so: there are no holes, so an index the
-     * receiver does not have is undefined in the copy (V8 leaves a hole there), and a run of more than
-     * 4096 of them is the RangeError that writing past an array's end is */
+     * receiver does not have is undefined in the copy (V8 leaves a hole there); the lengths are V8's */
     eq("const A = Array.prototype; const r = A.map.call({ length: 3, 0: 1 }, (x) => x * 2), s = A.slice.call({ length: 3, 1: 'b' }), d = A.splice.call({ length: 3, 1: 'b' }, 0, 3); JSON.stringify([r, 1 in r, Object.keys(r), s, 0 in s, d, 2 in d]);",
        "[[2,null,null],true,[\"0\",\"1\",\"2\"],[null,\"b\",null],true,[null,\"b\",null],true]");
     eq("const A = Array.prototype; const t = (f) => { try { return f().length; } catch (e) { return e.constructor.name + ': ' + e.message; } }; [t(() => A.map.call({ length: 4097, 4096: 1 }, (x) => x)), t(() => A.map.call({ length: 4098, 4097: 1 }, (x) => x)), t(() => A.slice.call({ length: 5000 })), t(() => A.splice.call({ length: 6000, 0: 1 }, 0)), t(() => A.filter.call({ length: 6000, 5999: 1 }, () => true)), t(() => A.toReversed.call({ length: 5000 })), t(() => A.concat.call({ length: 5000 }))].join(' | ');",
-       "4097 | RangeError: Invalid array length | RangeError: Invalid array length | RangeError: Invalid array length | 1 | 5000 | 1");
+       "4097 | 4098 | 5000 | 6000 | 1 | 5000 | 1");
+    /* no holes: Array(n), a length set and a write past the end fill every slot up to the length with
+     * undefined, so the length is V8's (the output is node's) */
+    eq("const t = (l, f) => { let s; try { s = JSON.stringify(f()); } catch (e) { s = e.constructor.name + ': ' + e.message; } return l + ' ' + s; }; [t('ctor', () => [new Array(5000).length, Array(4097).length, new Array(100000).length, new Array(5000)[4999], Array(5000).fill(7)[4999]]), t('length', () => { const a = [1, 2]; a.length = 10000; const b = a[9999]; a.length = 1; a.length = 6000; return [a.length, b, a[0], a[5999]]; }), t('write past', () => { const a = []; a[10000] = 1; const b = [1]; b['20000'] = 2; b.push(3); return [a.length, a[10000], b.length, b[20000], b[20001], b.indexOf(2)]; }), t('not an index', () => { const a = []; a[2 ** 32 - 1] = 1; return [a.length, a[2 ** 32 - 1]]; }), t('keys', () => [...Array(5000).keys()].length), t('regrown', () => { const c = Array(6000).fill(7); c.length = 1; c.length = 6000; return [c[0], c[5], c[5999], c.indexOf(7, 1)]; })].join(\"\\n\");",
+       "ctor [5000,4097,100000,null,7]\nlength [6000,null,1,null]\nwrite past [10001,1,20002,2,3,20000]\nnot an index [0,1]\nkeys 5000\nregrown [7,null,null,-1]");
+    /* and the longest array is V8's without holes, 2**27: past it these are the RangeError V8 gives such
+     * an array (V8 goes on with a sparse one there), before anything is allocated */
+    eq("const t = (l, f) => { let s; try { s = JSON.stringify(f()); } catch (e) { s = e.constructor.name + ': ' + e.message; } return l + ' ' + s; }; [t('ctor', () => Array(2 ** 27 + 1)), t('length', () => { const a = []; a.length = 2 ** 27 + 1; }), t('write', () => { const a = []; a[2 ** 27] = 1; }), t('last index', () => { const a = [1]; a[2 ** 32 - 2] = 1; }), t('toSpliced', () => [1].toSpliced(0, 0, 2)), t('untouched', () => { const a = [1]; try { a[2 ** 27] = 2; } catch (e) {} try { a.length = 2 ** 28; } catch (e) {} return a; })].join(\"\\n\");",
+       "ctor RangeError: Invalid array length\nlength RangeError: Invalid array length\nwrite RangeError: Invalid array length\nlast index RangeError: Invalid array length\ntoSpliced [2,1]\nuntouched [1]");
     /* and there are no wrapper objects, so a primitive receiver stands for its own: where V8 hands back
      * or passes on `Object(receiver)`, this is the primitive */
     eq("const A = Array.prototype; const seen = []; A.map.call('ab', function (x, i, t) { seen.push(typeof t, t === 'ab'); return x; }); [typeof A.fill.call('a', 1, 1), typeof A.reverse.call(5), typeof A.sort.call(true), A.reverse.call('a') === 'a', typeof A.concat.call('ab')[0], seen].join();",

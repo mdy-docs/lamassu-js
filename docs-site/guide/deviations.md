@@ -180,15 +180,18 @@ string V8 refuses too gets that message where V8 has another: `import { "a" } fr
   arrays shorter than 16 are sorted by insertion for `toSorted` too. A Node release on newer V8
   gives the same sequence as here.
 - **No holes.** Array storage is a flat vector, not a sparse structure —
-  every index up to `.length` is a real, materialized slot. `Array(n)` and
-  `arr.length = n` both throw `RangeError` past a fixed growth cap rather
-  than eagerly allocating an attacker-chosen size; see
+  every index up to `.length` is a real, materialized slot, `undefined` where
+  nothing was put (`1 in new Array(3)` is `true`). The longest array is
+  2\*\*27 elements, the longest V8 keeps without holes; past it `Array(n)`,
+  `arr.length = n` and a write at index `n` are `RangeError: Invalid array
+  length`, where V8 goes on with a sparse array up to 2\*\*32 - 1. Filling
+  the slots counts against the heap limit and the fuel budget; see
   [Built-ins → Array](/guide/builtins#array).
 - **An array method on another receiver gives V8's result, but for the holes.** The methods
   are generic as V8's are (`Array.prototype.map.call({ length: 3, 0: 'a' }, f)`), and where V8's
   result is an array with a hole for each index the receiver did not have (`map`, `slice`,
   `splice`'s removed elements, `concat`), the result here has `undefined` there: `1 in result`
-  is `true` and `Object.keys` lists the index. A run of more than 4096 such indices is
+  is `true` and `Object.keys` lists the index. A result longer than 2\*\*27 is
   `RangeError: Invalid array length`, the error writing that far past an array's end is. An
   object receiver itself is left exactly as V8 leaves it, missing indices included.
 - **`flat` goes 2000 arrays deep**, the depth calls go here: an array nested further (or one

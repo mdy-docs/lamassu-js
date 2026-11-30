@@ -3126,7 +3126,7 @@ static bool am_toSpliced(JsContext *ctx, JsValue tv, const JsValue *args, int ar
         return false;
     uint32_t items = argc > 2 ? (uint32_t)argc - 2 : 0;
     uint64_t nlen = (uint64_t)len - skip + items;
-    if (nlen > UINT32_MAX)
+    if (nlen > JS_MAX_ARRAY_LENGTH)
         return native_throw(ctx, r, "RangeError: Invalid array length");
     JsObject *out = js_array_new_cell(ctx, (uint32_t)nlen);
     if (!out)
@@ -3171,8 +3171,8 @@ static bool am_with(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
  *     it: a string's indices and length are read, and refuse a write as a String's do; a write
  *     to a number or a boolean goes nowhere; and a method that returns its receiver, or hands it
  *     to a callback, gives the primitive;
- *   - a result array has no holes: an index the receiver lacks is undefined in it, and a run of
- *     more than JS_MAX_ARRAY_GAP of them is the RangeError a sparse write is;
+ *   - a result array has no holes: an index the receiver lacks is undefined in it, and one
+ *     longer than JS_MAX_ARRAY_LENGTH is the RangeError a write past it is;
  *   - `length` may be anything up to 2**53 - 1, so every step is charged to the fuel budget and
  *     polls the interrupt flag (js_native_charge): a native otherwise costs one unit.
  * --------------------------------------------------------------------- */
@@ -3358,7 +3358,7 @@ static bool gen_out_put(Gen *g, double n, JsValue v) {
         ok = create_data_property(g->ctx, g->out, js_number(n), v);
     } else {
         JsObject *out = js_value_object(g->out);
-        if (n >= GEN_MAX_ARRAY || n - out->elem_count > JS_MAX_ARRAY_GAP) {
+        if (n >= JS_MAX_ARRAY_LENGTH) {
             js_gc_unprotect(g->ctx->vm, &v);
             return native_throw(g->ctx, g->r, GEN_BAD_LENGTH);
         }
@@ -7718,9 +7718,9 @@ static bool arr_from(JsContext *ctx, JsValue tv, const JsValue *args, int argc, 
  * One numeric argument means "empty array of that length" (spec's special
  * case); anything else — zero args, or one non-numeric, or several — means
  * "array of these elements", like Array.of. No holes here (an array's elements
- * are a flat JsValue vector, apart from its named properties' table), so a
- * length past JS_MAX_ARRAY_GAP is refused rather than eagerly filled: same
- * memory-exhaustion guard as growing an array via index assignment. */
+ * are a flat JsValue vector, apart from its named properties' table), so the
+ * length is filled with undefined, and one past JS_MAX_ARRAY_LENGTH is the
+ * RangeError V8 gives an array without holes that long. */
 static bool g_Array(JsContext *ctx, JsValue tv, const JsValue *args, int argc, JsValue *r) {
     (void)tv;
     if (argc == 1 && js_is_number(args[0])) {
@@ -7732,7 +7732,7 @@ static bool g_Array(JsContext *ctx, JsValue tv, const JsValue *args, int argc, J
         uint32_t n = (uint32_t)d;
         if ((double)n != d)
             return native_throw(ctx, r, "RangeError: Invalid array length");
-        if (n > JS_MAX_ARRAY_GAP)
+        if (n > JS_MAX_ARRAY_LENGTH)
             return native_throw(ctx, r, "RangeError: Invalid array length");
         JsObject *out = js_array_new_cell(ctx, n);
         if (!out)

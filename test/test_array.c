@@ -188,14 +188,20 @@ static void test_limits(void) {
     ok("…but not a new one", !js_array_set(vm, sealed, 5, js_number(9)));
     ok("…and not a push", !js_array_push(vm, sealed, js_number(3)));
 
-    /* Every slot up to the index is materialized, so an unbounded index would
-     * be an unbounded allocation — the same ceiling the interpreter applies. */
+    /* Every slot up to the index is made, so the index is held to the longest
+     * array (2**27, V8's without holes) — the ceiling the interpreter applies. */
     JsValue arr = js_array_new(ctx, 0);
     js_gc_protect(vm, &arr);
-    ok("a gap wider than the limit is refused",
-       !js_array_set(vm, arr, 1000000u, js_number(1)));
+    ok("an index past the longest array is refused",
+       !js_array_set(vm, arr, 1u << 27, js_number(1)));
+    ok("…as is the last index there is", !js_array_set(vm, arr, 0xFFFFFFFEu, js_number(1)));
     ok("…and the array is untouched", js_array_length(arr) == 0);
-    ok("a gap inside the limit is allowed", js_array_set(vm, arr, 100, js_number(1)));
+    ok("a wide gap inside it is filled", js_array_set(vm, arr, 1000000u, js_number(1)) &&
+                                         js_array_length(arr) == 1000001 &&
+                                         js_is_undefined(js_array_get(arr, 999999)) &&
+                                         js_get_number(js_array_get(arr, 1000000)) == 1);
+    ok("a reserve past the longest array is no array",
+       js_is_undefined(js_array_new(ctx, (1u << 27) + 1)));
 
     js_gc_unprotect(vm, &arr);
     js_gc_unprotect(vm, &sealed);

@@ -1141,13 +1141,15 @@ static inline JsFunctionCell *js_value_function(JsValue v) {
 }
 static inline JsPromise *js_value_promise(JsValue v) { return (JsPromise *)js_value_cell(v); }
 
-/* Largest one-shot growth (by index-assignment gap, or a bare `Array(n)`
- * length/constructor call) a script may force before hitting a RangeError —
- * arrays have no holes here, so every slot up to the requested length is
- * eagerly materialized; this bounds the memory an untrusted script can make
- * one call allocate. Shared by js_interp.c (property-set path) and
- * js_builtins.c (the Array constructor). */
-#define JS_MAX_ARRAY_GAP 4096u
+/* Longest array: V8's for an array without holes (kMaxFixedArrayCapacity, 2**27), past which a
+ * dense array is its "Invalid array length" too. Arrays have no holes here, so every slot up to
+ * a length is made, undefined where nothing was put: `new Array(n)`, `a.length = n` and a write
+ * past the end fill the gap, and anything longer than this is that RangeError (V8 goes on with
+ * a dictionary of elements there). What a long array costs is bounded the way a long string is:
+ * its block by the heap limit, filling it by the budget (js_realloc_raw charges the block,
+ * array_set_index the slots it fills). Growth stops here too, so the capacity, doubled, never
+ * wraps a uint32_t, nor its byte size a 32-bit size_t (2**27 * 8 is 1 GB). */
+#define JS_MAX_ARRAY_LENGTH (1u << 27)
 
 /* Longest string, in UTF-16 code units, any operation may produce (V8's is
  * 2^29-24; this one is lower on purpose). Bounds what one call from an

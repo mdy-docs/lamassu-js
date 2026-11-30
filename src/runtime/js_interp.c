@@ -1570,12 +1570,16 @@ static JsPropStatus set_property(JsContext *ctx, JsValue base, JsValue key,
     if (o->obj_kind == JS_OBJ_ARRAY) {
         uint32_t idx;
         if (key_to_index(key, &idx)) {
-            if (idx <= o->elem_count || idx - o->elem_count <= JS_MAX_ARRAY_GAP) {
-                if (!js_array_set_index_safe(vm, o, idx, val))
-                    return JS_PROP_OOM;
-                return JS_PROP_OK;
+            /* Past the end the gap is filled (no holes: JS_MAX_ARRAY_LENGTH), so the length is
+             * what V8's is; an index past the longest array is its RangeError, not a named
+             * property the length, push and the iterators would not see. */
+            if (idx >= JS_MAX_ARRAY_LENGTH) {
+                *errmsg = "RangeError: Invalid array length";
+                return JS_PROP_TYPE_ERROR;
             }
-            /* very sparse: fall through to the props map */
+            if (!js_array_set_index_safe(vm, o, idx, val))
+                return JS_PROP_OOM;
+            return JS_PROP_OK;
         } else if (js_is_string(key) &&
                    units_is_ascii_str(js_value_string(key), "length")) {
             /* ArraySetLength (10.4.2.4) converts twice, ToUint32 and ToNumber, as V8 does: a
@@ -1599,7 +1603,7 @@ static JsPropStatus set_property(JsContext *ctx, JsValue base, JsValue key,
                 o->elem_count = n;
                 return JS_PROP_OK;
             }
-            if (n - o->elem_count > JS_MAX_ARRAY_GAP) {
+            if (n > JS_MAX_ARRAY_LENGTH) {
                 *errmsg = "RangeError: Invalid array length";
                 return JS_PROP_TYPE_ERROR;
             }

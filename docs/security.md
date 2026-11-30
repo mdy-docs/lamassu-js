@@ -151,7 +151,9 @@ Individual operations have their own ceilings:
 `JS_MAX_STRING_UNITS` for anything that builds a string (enforced in
 `js_string_cell_new` and `js_concat_cells`, so no string cell can exceed it, and
 in each builder's buffer, so none allocates past it before failing),
-`JS_MAX_ARRAY_GAP` for array growth per operation.
+`JS_MAX_ARRAY_LENGTH` for the longest array (2**27 elements, V8's for an array
+without holes: arrays have no holes here, so every slot up to the length is
+made, charged to the heap limit and the budget).
 
 **Regex.** The matcher is a backtracking engine, so it is protected by an
 explicit step budget proportional to subject length rather than by construction.

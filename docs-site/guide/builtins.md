@@ -159,8 +159,9 @@ as in V8: callable with anything, returning `undefined`, not a constructor, with
 
 ## `Array`
 
-`Array(...)` / `new Array(...)`: one numeric argument creates an empty
-array of that length; anything else behaves like `Array.of`.
+`Array(...)` / `new Array(...)`: one numeric argument creates an array of
+that length, every element `undefined` (there are no holes); anything else
+behaves like `Array.of`.
 
 `Array.prototype` is itself an array, as in V8: empty, with its own `length`
 (`Array.isArray(Array.prototype)`, `JSON.stringify(Array.prototype)` is `[]`), and its prototype
@@ -234,9 +235,10 @@ is `Object.prototype`.
   longest string there is (see [`String`](#string)), is `RangeError: Invalid string length`.
 
 Array elements are a flat `JsValue` vector (no holes/sparse storage), so
-`arr.length = n` or `Array(n)` for a very large `n` throws
-`RangeError` rather than allocating unboundedly — see
-[Deviations](/guide/deviations).
+`Array(n)`, `arr.length = n` and a write past the end fill every slot up to
+the new length with `undefined`. The longest array is 2\*\*27 elements, V8's
+for an array without holes: past it, any of these is
+`RangeError: Invalid array length` — see [Deviations](/guide/deviations).
 
 ## `String`
 

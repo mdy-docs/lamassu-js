@@ -89,6 +89,8 @@ JsObject *js_array_new_cell(JsContext *ctx, uint32_t reserve) {
     o->elems = NULL;
     o->elem_count = o->elem_cap = 0;
     o->proto = ctx->array_proto ? js_value_from_cell(&ctx->array_proto->gc) : js_undefined();
+    if (reserve > JS_MAX_ARRAY_LENGTH) /* no array holds that many: the callers check first */
+        return NULL;
     if (reserve) {
         if (!vm->gc_stress)
             o->elems = js_realloc_raw(vm, NULL, 0, (size_t)reserve * sizeof(JsValue));
@@ -111,9 +113,13 @@ JsObject *js_array_new_cell(JsContext *ctx, uint32_t reserve) {
 static bool js_array_reserve(JsVm *vm, JsObject *arr, uint32_t want, bool safe) {
     if (want <= arr->elem_cap)
         return true;
-    uint32_t ncap = arr->elem_cap ? arr->elem_cap * 2 : 8;
+    if (want > JS_MAX_ARRAY_LENGTH)
+        return false;
+    uint32_t ncap = arr->elem_cap ? arr->elem_cap * 2 : 8; /* elem_cap <= 2**27: no wrap */
     while (ncap < want)
         ncap *= 2;
+    if (ncap > JS_MAX_ARRAY_LENGTH)
+        ncap = JS_MAX_ARRAY_LENGTH;
     size_t old_size = (size_t)arr->elem_cap * sizeof(JsValue), new_size = (size_t)ncap * sizeof(JsValue);
     JsValue *ne = safe ? js_realloc_safe(vm, arr->elems, old_size, new_size)
                        : js_realloc_raw(vm, arr->elems, old_size, new_size);
@@ -134,6 +140,19 @@ bool js_array_append(JsVm *vm, JsObject *arr, JsValue v) {
     return true;
 }
 
+/* The slots of ARR from its end up to IDX, undefined (there are no holes), with room for them
+ * made. Charged as guest work before it is done: room the array already had (a length set back
+ * up after it was cut) is otherwise a fill of up to 2**27 slots for one instruction. A fill the
+ * budget cannot pay for is not done, as the allocator does not make a block whose charge would
+ * spend it: the fiber throws the budget's error. Out of line: an append has no gap. */
+static JS_NOINLINE bool array_fill_gap(JsObject *arr, uint32_t idx) {
+    if (!js_work_ahead((uint64_t)(idx - arr->elem_count) * sizeof(JsValue)))
+        return false;
+    for (uint32_t i = arr->elem_count; i < idx; i++)
+        arr->elems[i] = js_undefined();
+    return true;
+}
+
 static bool array_set_index(JsVm *vm, JsObject *arr, uint32_t idx, JsValue v, bool safe) {
     if (idx < arr->elem_count) {
         arr->elems[idx] = v;
@@ -141,8 +160,8 @@ static bool array_set_index(JsVm *vm, JsObject *arr, uint32_t idx, JsValue v, bo
     }
     if (!js_array_reserve(vm, arr, idx + 1, safe))
         return false;
-    for (uint32_t i = arr->elem_count; i < idx; i++)
-        arr->elems[i] = js_undefined();
+    if (idx > arr->elem_count && !array_fill_gap(arr, idx))
+        return false;
     arr->elems[idx] = v;
     arr->elem_count = idx + 1;
     return true;
@@ -335,10 +354,8 @@ bool js_array_set(JsVm *vm, JsValue arr, uint32_t index, JsValue value) {
         return false;
     if ((o->obj_flags & JS_OBJ_NO_ADD) && index >= o->elem_count)
         return false;
-    /* The same ceiling the interpreter puts on an index-assignment gap: every
-     * slot up to `index` is materialized, so an unbounded index would be an
-     * unbounded allocation. */
-    if (index >= o->elem_count && index - o->elem_count >= JS_MAX_ARRAY_GAP)
+    /* The longest array (JS_MAX_ARRAY_LENGTH): every slot up to `index` is made */
+    if (index >= JS_MAX_ARRAY_LENGTH)
         return false;
     return js_array_set_index(vm, o, index, value); /* which never collects */
 }

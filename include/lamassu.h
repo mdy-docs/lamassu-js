@@ -251,12 +251,13 @@ JsValue js_object_key_at(JsValue obj, size_t index);
  * [[Prototype]] walk, no `length` setter, no holes. Arrays here are dense.
  */
 bool     js_is_array(JsValue v);
-JsValue  js_array_new(JsContext *ctx, uint32_t reserve);            /* undefined on OOM */
+JsValue  js_array_new(JsContext *ctx, uint32_t reserve);            /* undefined on OOM or past 2**27 */
 uint32_t js_array_length(JsValue arr);                              /* 0 if not an array */
 JsValue  js_array_get(JsValue arr, uint32_t index);                 /* undefined past the end */
 /* Setting past the end fills the gap with undefined, as assigning to an index
- * does in the interpreter; a gap wider than the engine's limit is refused
- * rather than allowed to allocate without bound. */
+ * does in the interpreter (arrays have no holes). An index past the longest
+ * array, 2**27 elements (V8's without holes), is refused, as is a fill the
+ * heap limit has no room for. */
 bool     js_array_set(JsVm *vm, JsValue arr, uint32_t index, JsValue value);
 bool     js_array_push(JsVm *vm, JsValue arr, JsValue value);
 
