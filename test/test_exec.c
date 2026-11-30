@@ -1624,6 +1624,41 @@ static void test_interrupt(void) {
     free(out);
 }
 
+/* A stopped run leaves its queue behind (js_run_jobs stops dequeuing once interrupted); a host that
+ * uses the VM again drops it with js_discard_jobs, and none of it runs in the next run. */
+static void test_discard_jobs(void) {
+    JsVm *vm = js_vm_new(NULL);
+    JsContext *ctx = js_context_new(vm);
+    static const uint16_t name[] = {'s','t','o','p','N','o','w'};
+    js_register_native(ctx, name, 7, native_stop_now, NULL);
+    static const char src[] = "globalThis.n = 0;"
+                              "Promise.resolve().then(() => { n = 1; stopNow(); });"
+                              "Promise.resolve().then(() => { n = 2; });"
+                              "Promise.reject(new Error('left')).catch(() => { n = 3; });";
+    uint16_t u[sizeof src];
+    for (size_t i = 0; i < sizeof src - 1; i++) u[i] = (uint16_t)(unsigned char)src[i];
+    const char *em; uint32_t ep;
+    JsValue fn = js_compile_module(ctx, u, sizeof src - 1, &em, &ep);
+    CHECK(js_is_function(fn));
+    js_gc_protect(vm, &fn);
+    JsValue p = js_run_module(ctx, fn);
+    js_gc_protect(vm, &p);
+    js_run_jobs(ctx);
+    CHECK(js_vm_interrupted(vm));
+    CHECK(js_has_pending_jobs(ctx));
+    CHECK(js_discard_jobs(ctx) > 0);
+    CHECK(!js_has_pending_jobs(ctx));
+    js_vm_clear_interrupt(vm);
+    js_run_jobs(ctx);
+    static const uint16_t nn[] = {'n'};
+    JsValue n = js_object_get(vm, js_context_globals(ctx), js_atom(vm, nn, 1));
+    CHECK(js_is_number(n) && js_get_number(n) == 1); /* the first job stopped the run; the others never ran */
+    CHECK(js_discard_jobs(ctx) == 0);
+    js_gc_unprotect(vm, &p);
+    js_gc_unprotect(vm, &fn);
+    js_vm_free(vm);
+}
+
 /*
  * The one error the engine must never fail to describe is the one saying
  * allocation failed — building its message allocates too. Under a tight heap
@@ -2065,6 +2100,7 @@ int main(void) {
     test_heap_limit_is_a_hard_cap();
     test_regex_memory_is_capped();
     test_interrupt();
+    test_discard_jobs();
     test_error_cause();
     test_oom_is_reported();
     test_refused_second_block();

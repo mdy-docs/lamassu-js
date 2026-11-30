@@ -138,6 +138,16 @@ size_t js_vm_allocated_bytes(const JsVm *vm);
 size_t js_vm_held_bytes(const JsVm *vm);
 
 /*
+ * The heap limit, changed after js_vm_new: what JsVmConfig.heap_limit set (0 = unlimited). For a host
+ * whose own memory shares one budget with the VM's, so the VM's share can shrink as the host's grows.
+ * A limit below what the VM already holds frees nothing; it refuses the VM's next growth, which
+ * collects first as a refusal under any limit does. Callable between runs and while the VM runs (from
+ * a native), on the VM's own thread only.
+ */
+void   js_vm_set_heap_limit(JsVm *vm, size_t bytes);
+size_t js_vm_heap_limit(const JsVm *vm);
+
+/*
  * True once the VM has hit an allocation failure it could not report cleanly —
  * specifically, one that forced the collector off (see js_gc_protect). The VM
  * stays memory-safe and keeps refusing work with out-of-memory errors, but it
@@ -451,6 +461,14 @@ bool    js_reject(JsContext *ctx, JsValue promise, JsValue reason);
  * those queue. */
 void js_run_jobs(JsContext *ctx);
 bool js_has_pending_jobs(const JsContext *ctx);
+/*
+ * Drops every queued job without running it, and says how many. For a host ending a run it stopped:
+ * once interrupted, js_run_jobs leaves the queue as it is, and a VM used again would run the stopped
+ * run's reactions in the next one (V8 likewise drops its microtask queue when execution is
+ * terminated). The promises those jobs would have settled stay pending, and async functions waiting
+ * on them never resume. 0, dropping nothing, when called from inside js_run_jobs.
+ */
+size_t js_discard_jobs(JsContext *ctx);
 
 /* Promise introspection: -1 = not a promise, 0 = pending, 1 = fulfilled,
  * 2 = rejected. */

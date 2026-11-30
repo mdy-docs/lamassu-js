@@ -60,6 +60,8 @@ JsVm *js_vm_new(const JsVmConfig *cfg); // cfg may be NULL for defaults
 void  js_vm_free(JsVm *vm);
 size_t js_vm_allocated_bytes(const JsVm *vm); // bytes the engine's data asked for
 size_t js_vm_held_bytes(const JsVm *vm);      // bytes held from realloc_fn: what heap_limit caps
+void   js_vm_set_heap_limit(JsVm *vm, size_t bytes); // change heap_limit later (0 = unlimited)
+size_t js_vm_heap_limit(const JsVm *vm);
 
 JsContext *js_context_new(JsVm *vm);
 void       js_context_free(JsContext *ctx);
@@ -91,6 +93,12 @@ native back into script (a host function calling a script callback counts as
 one), past which the call throws `RangeError: Maximum call stack size
 exceeded`. Both are compile-time constants (`JS_MAX_FRAMES`,
 `JS_MAX_REENTRY` in `src/runtime/js_interp.c`).
+
+`js_vm_set_heap_limit` changes the limit after `js_vm_new`, between runs or
+from a native while one is running (on the VM's thread). A host whose own
+buffers share one memory budget with the engine lowers the engine's share as
+its own grow; a limit below what the VM already holds frees nothing and refuses
+its next growth.
 
 `heap_limit` is checked before each allocation, so the total never exceeds it,
 and it covers bulk allocations (property maps, array element buffers, fiber
@@ -126,6 +134,17 @@ itself, so guest code cannot catch it and carry on; the run unwinds and the
 host gets control back. The flag is **not** cleared automatically — call
 `js_vm_clear_interrupt` before using the VM again, or every subsequent
 instruction keeps throwing.
+
+```c
+size_t js_discard_jobs(JsContext *ctx);
+```
+
+Once interrupted, `js_run_jobs` stops dequeuing and leaves the queue as it is.
+A host that clears the flag and uses the VM again would then run the stopped
+run's promise reactions in the next one, so drop them first:
+`js_discard_jobs` empties the queue without running anything and says how
+many jobs it dropped (V8 likewise drops its microtask queue when execution is
+terminated). The promises those jobs would have settled stay pending.
 
 ::: warning Latency is bounded by the dispatch loop, not by wall-clock
 The flag is read between instructions, so a builtin already running (a large

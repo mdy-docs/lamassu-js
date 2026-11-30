@@ -185,7 +185,7 @@ someone else's code means passing them:
 | --- | --- |
 | CLI (`build/lamassu`, and the wasip2 build) | `--fuel N`, `--heap-limit N` (`K`/`M`/`G` suffixes accepted) |
 | npm package (`@mdy-docs/lamassu-js`) | `createLamassu({ fuel, heapLimit })`, or `setLimits()` later |
-| C API | `js_context_set_fuel`, `JsVmConfig.heap_limit` |
+| C API | `js_context_set_fuel`, `JsVmConfig.heap_limit` (and `js_vm_set_heap_limit` to change it later) |
 
 **Re-arm the fuel budget per turn.** `js_context_set_fuel` arms one turn — a
 top-level run plus the microtask drain it feeds. A server that sets it once at
@@ -277,6 +277,9 @@ construction rather than by omission:
   `realloc` of a large block may briefly hold the old block and the new one at
   once. A host that needs a true RSS ceiling should enforce it in the
   `JsReallocFn` it supplies, which is the only place with the real numbers.
+  A host whose natives hold large buffers of their own (geometry, images) can
+  give them and the VM one budget: count its own bytes and lower the VM's share
+  with `js_vm_set_heap_limit` as they grow.
 
 Closed recently, listed because embeddings written against the old behaviour may
 still be compensating for them:

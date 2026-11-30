@@ -526,6 +526,25 @@ bool js_has_pending_jobs(const JsContext *ctx) {
     return ctx->vm->jobs_head != NULL;
 }
 
+/* Drops the queue without running it (lamassu.h). Not from inside a drain: the running jobs are on
+ * running_job, and the queue may be one a nested drain is walking. */
+size_t js_discard_jobs(JsContext *ctx) {
+    JsVm *vm = ctx->vm;
+    if (vm->running_job)
+        return 0;
+    size_t n = 0;
+    while (vm->jobs_head) {
+        JsJob *job = vm->jobs_head;
+        vm->jobs_head = job->next;
+        job->trace = NULL;
+        job_recycle(vm, job);
+        n++;
+    }
+    vm->jobs_tail = NULL;
+    jobs_free_trim(vm);
+    return n;
+}
+
 /* ---- host API ---- */
 
 JsValue js_promise_new(JsContext *ctx) {

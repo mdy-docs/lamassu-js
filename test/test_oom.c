@@ -530,11 +530,51 @@ static void test_frames(void) {
     CHECK(made > 100);
 }
 
+
+/* js_vm_set_heap_limit: a limit set after js_vm_new refuses growth past it, a native may lower it
+ * mid-run, and 0 lifts it again */
+static JsVm *limit_vm;
+static size_t limit_to;
+static bool lower_limit(JsContext *ctx, JsValue this_val, const JsValue *args, int argc, JsValue *result) {
+    (void)ctx; (void)this_val; (void)args; (void)argc;
+    js_vm_set_heap_limit(limit_vm, limit_to);
+    *result = js_undefined();
+    return true;
+}
+
+static void test_set_limit(void) {
+    World w;
+    CHECK(world_open(&w, 0, false));
+    JsValue v = js_undefined();
+    js_gc_protect(w.vm, &v);
+    static const char BIG[] = "const a = []; for (let i = 0; i < 20000; i++) a.push('x' + i); globalThis.keep = a;";
+    CHECK(js_vm_heap_limit(w.vm) == 0);
+    CHECK(run(&w, BIG, &v) == RAN);
+    js_vm_set_heap_limit(w.vm, js_vm_held_bytes(w.vm) + 64 * 1024);
+    CHECK(run(&w, "globalThis.more = []; for (let i = 0; i < 200000; i++) more.push('y' + i);", &v) == REJECTED);
+    CHECK(message_is_oom(w.ctx, v));
+    js_vm_set_heap_limit(w.vm, 0);
+    CHECK(run(&w, "globalThis.more = []; for (let i = 0; i < 200000; i++) more.push('y' + i);", &v) == RAN);
+    /* lowered from inside a run: the script's next growth is refused, and it can catch that */
+    limit_vm = w.vm;
+    limit_to = js_vm_held_bytes(w.vm) + 64 * 1024;
+    JsValue fn = js_native_new(w.ctx, "lower", lower_limit, NULL);
+    js_gc_protect(w.vm, &fn);
+    static const uint16_t LOWER[] = { 'l', 'o', 'w', 'e', 'r' };
+    CHECK(js_object_set(w.vm, js_context_globals(w.ctx), js_atom(w.vm, LOWER, 5), fn));
+    CHECK(run(&w, "globalThis.more = null; lower(); let r = 'ran'; try { const b = []; for (let i = 0; i < 400000; i++) b.push('z' + i); } catch (e) { r = e.message; } if (r !== 'out of memory') throw new Error(r);", &v) == RAN);
+    js_vm_set_heap_limit(w.vm, 0);
+    js_gc_unprotect(w.vm, &fn);
+    js_gc_unprotect(w.vm, &v);
+    world_close(&w, "set_limit");
+}
+
 int main(void) {
     test_reserve();
     test_every_limit();
     test_caught();
     test_frames();
+    test_set_limit();
     if (checks_failed) {
         fprintf(stderr, "%d of %d oom checks FAILED\n", checks_failed, checks_run);
         return 1;

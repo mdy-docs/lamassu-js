@@ -199,6 +199,17 @@ size_t js_vm_held_bytes(const JsVm *vm) {
     return vm->bytes_held;
 }
 
+void js_vm_set_heap_limit(JsVm *vm, size_t bytes) {
+    vm->heap_limit = bytes;
+    /* as js_vm_new paces a limited VM: the next collection before half the room is gone */
+    if (bytes && vm->gc_threshold > bytes / 2)
+        vm->gc_threshold = bytes / 2;
+}
+
+size_t js_vm_heap_limit(const JsVm *vm) {
+    return vm->heap_limit;
+}
+
 bool js_vm_out_of_memory(const JsVm *vm) {
     return vm->gc_suspended;
 }
