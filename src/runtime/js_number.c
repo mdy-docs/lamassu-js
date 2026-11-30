@@ -677,11 +677,16 @@ int js_number_exact(double d, char *digits, int *e10) {
     return end - start;
 }
 
-JsString *js_number_to_string(JsVm *vm, double d) {
-    char buf[40];
+size_t js_number_units(double d, uint16_t units[JS_NUMBER_UNITS_MAX]) {
+    char buf[JS_NUMBER_UNITS_MAX];
     size_t len = js_dtoa(d, buf);
-    uint16_t units[40];
     for (size_t i = 0; i < len; i++)
         units[i] = (uint16_t)(unsigned char)buf[i];
+    return len;
+}
+
+JsString *js_number_to_string(JsVm *vm, double d) {
+    uint16_t units[JS_NUMBER_UNITS_MAX];
+    size_t len = js_number_units(d, units);
     return js_string_cell_new(vm, units, len);
 }

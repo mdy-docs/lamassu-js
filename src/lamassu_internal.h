@@ -1434,6 +1434,13 @@ uint32_t  js_units_hash(const uint16_t *units, size_t len, uint32_t seed);
 uint32_t  js_units_hash_from(uint32_t h, const uint16_t *units, size_t len);
 JsString *js_string_cell_new(JsVm *vm, const uint16_t *units, size_t len); /* NULL: OOM, or len > JS_MAX_STRING_UNITS */
 JsString *js_atoms_find(JsVm *vm, const uint16_t *units, size_t len, uint32_t hash);
+/* A number's string (ToString) into UNITS without allocating; its length. */
+#define JS_NUMBER_UNITS_MAX 40
+size_t js_number_units(double d, uint16_t units[JS_NUMBER_UNITS_MAX]);
+/* The interned key a property read looks up, found without making it (js_interp.c): NULL with
+ * *ABSENT when no atom has those characters, so no object has that property; NULL without it on
+ * out of memory or an error pending from an object's toString. */
+JsString *js_lookup_key(JsContext *ctx, JsValue key, bool *absent);
 JsString *js_intern_cell(JsVm *vm, JsString *s); /* canonical string, or NULL on OOM */
 JsString *js_intern_cell_safe(JsVm *vm, JsString *s); /* the same, and a GC safe point */
 void      js_atoms_remove(JsVm *vm, JsString *s);

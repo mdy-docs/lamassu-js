@@ -517,6 +517,49 @@ static JsString *to_prop_key(JsContext *ctx, JsValue key) {
     return js_intern_cell(vm, s);
 }
 
+/*
+ * The key a read looks a property up with, without allocating. Every property map is keyed by
+ * interned strings, and an atom lives as long as some map (or anything else) holds it, so a key
+ * whose characters are in no atom is a key no object has. Reads used to make the key anyway:
+ * `obj[3]` built the string "3" each time (a cell, garbage at once), and a key no object had was
+ * then put into the atom table. Now a number's digits are formatted on the stack and an
+ * uninterned string's characters looked up as they are; only an object key, whose toString may
+ * run, is converted as before.
+ */
+JS_NOINLINE JsString *js_lookup_key(JsContext *ctx, JsValue key, bool *absent) {
+    JsVm *vm = ctx->vm;
+    *absent = false;
+    JsString *s, *found;
+    if (js_is_string(key)) {
+        s = js_value_string(key);
+        if (s->interned)
+            return s;
+        found = js_atoms_find(vm, s->units, s->length, s->hash);
+    } else if (js_is_number(key)) {
+        uint16_t u[JS_NUMBER_UNITS_MAX];
+        size_t n = js_number_units(js_get_number(key), u);
+        found = js_atoms_find(vm, u, n, js_units_hash(u, n, vm->hash_seed));
+    } else {
+        s = js_op_to_string(ctx, key); /* ToPropertyKey: an object's toString may run */
+        if (!s)
+            return NULL;
+        found = s->interned ? s : js_atoms_find(vm, s->units, s->length, s->hash);
+    }
+    if (!found)
+        *absent = true;
+    return found;
+}
+
+/* js_lookup_key with the common case in line: a key already interned (every name the compiler
+ * saw is), so a read of `o.x` pays nothing for the rest. */
+static inline JsString *lookup_key(JsContext *ctx, JsValue key, bool *absent) {
+    if (js_is_string(key) && js_value_string(key)->interned) {
+        *absent = false;
+        return js_value_string(key);
+    }
+    return js_lookup_key(ctx, key, absent);
+}
+
 /* to_prop_key for the key of a property about to be set, where a new key makes the table of
  * interned strings grow: a GC safe point (js_intern_cell_safe). The base and the value are the
  * caller's, rooted. */
@@ -654,9 +697,10 @@ static JsPropStatus method_lookup(JsContext *ctx, JsObject *table, JsValue key,
     *found = false;
     if (!table || !js_is_string(key))
         return JS_PROP_OK;
-    JsString *k = js_intern_cell(ctx->vm, js_value_string(key));
+    bool absent;
+    JsString *k = lookup_key(ctx, key, &absent);
     if (!k)
-        return JS_PROP_OOM;
+        return absent ? JS_PROP_OK : JS_PROP_OOM;
     JsValue v = js_map_get(&table->props, k, found);
     if (*found)
         *out = v;
@@ -669,10 +713,12 @@ static JsPropStatus method_lookup(JsContext *ctx, JsObject *table, JsValue key,
 static JsPropStatus proto_table_lookup(JsContext *ctx, JsObject *table, JsValue key, JsValue *out) {
     JsValue v = js_undefined();
     if (JS_UNLIKELY(!js_is_string(key))) { /* (5)[0], 'ab'[-1]: the property its string names */
-        JsString *k = to_prop_key(ctx, key);
-        if (!k)
+        bool absent;
+        JsString *k = lookup_key(ctx, key, &absent);
+        if (!k && !absent)
             return JS_PROP_OOM;
-        key = js_value_from_cell(&k->gc); /* interned (and held weakly, as every atom is) */
+        if (k) /* else no table has it: the key stays as it is, for a prototype a script set */
+            key = js_value_from_cell(&k->gc); /* interned (and held weakly, as every atom is) */
     }
     bool found;
     JsPropStatus st = method_lookup(ctx, table, key, &v, &found);
@@ -854,10 +900,17 @@ static bool is_length_key(JsValue key) {
 /* fn[k] or p[k] for a key that is not a string (f[0]): read with its canonical string key, as an
  * object's own properties are keyed. The interned key stays alive in the intern table. */
 JS_COLD static JsPropStatus cell_get_key(JsContext *ctx, JsValue base, JsValue key, JsValue *out) {
-    JsString *k = to_prop_key(ctx, key);
-    if (!k)
+    bool absent;
+    JsString *k = lookup_key(ctx, key, &absent);
+    if (k)
+        return get_property(ctx, base, js_value_from_cell(&k->gc), out);
+    if (!absent)
         return JS_PROP_OOM;
-    return get_property(ctx, base, js_value_from_cell(&k->gc), out);
+    /* not a property of its own (no map has the key): its [[Prototype]]'s, with the key as it is,
+     * since an array there answers an index from its elements */
+    *out = js_undefined();
+    JsValue up = js_get_proto(ctx, base);
+    return is_nullish(up) ? JS_PROP_OK : get_property(ctx, up, key, out);
 }
 
 /* A promise's property: what a script wrote onto it, then Promise.prototype's and
@@ -1198,11 +1251,11 @@ again:
                 return JS_PROP_OK;
             }
         }
-        JsString *k = to_prop_key(ctx, key);
-        if (!k)
+        bool absent, found = false;
+        JsString *k = lookup_key(ctx, key, &absent); /* absent: no map has it, nothing made */
+        if (!k && !absent)
             return JS_PROP_OOM;
-        bool found;
-        JsValue v = js_map_get(&o->props, k, &found);
+        JsValue v = k ? js_map_get(&o->props, k, &found) : js_undefined();
         if (found) {
             *out = v;
             return JS_PROP_OK;
@@ -1220,8 +1273,8 @@ again:
                 if (exotic_proto_get(ctx, po, key, out, &st))
                     return st;
             }
-            bool pfound;
-            JsValue pv = js_map_get(&po->props, k, &pfound);
+            bool pfound = false;
+            JsValue pv = k ? js_map_get(&po->props, k, &pfound) : js_undefined();
             if (pfound) {
                 *out = pv;
                 return JS_PROP_OK;
@@ -1323,11 +1376,10 @@ static bool own_prop_present(JsContext *ctx, JsObject *o, JsValue key) {
     if (o->obj_kind == JS_OBJ_REGEXP && js_is_string(key) && units_is_ascii_str(js_value_string(key), "lastIndex"))
         return true;
 #endif
-    JsString *k = to_prop_key(ctx, key);
-    if (!k)
-        return false;
-    bool found = false;
-    js_map_get(&o->props, k, &found);
+    bool absent, found = false;
+    JsString *k = lookup_key(ctx, key, &absent);
+    if (k)
+        js_map_get(&o->props, k, &found);
     return found;
 }
 
@@ -1377,7 +1429,8 @@ static JsValue set_error(JsContext *ctx, const char *msg, JsValue base, JsValue 
 static uint8_t own_prop_attrs(JsContext *ctx, JsObject *o, JsValue key) {
     uint8_t a = 0;
     if ((o->obj_flags & JS_OBJ_ATTRS) && js_is_string(key)) {
-        JsString *k = to_prop_key(ctx, key);
+        bool absent;
+        JsString *k = lookup_key(ctx, key, &absent);
         if (k)
             a = js_map_get_attrs(&o->props, k);
     }
@@ -1392,7 +1445,8 @@ JS_NOINLINE static const char *write_blocked_slow(JsContext *ctx, JsObject *o, J
                : (o->obj_flags & JS_OBJ_PROTO_CELL) ? SET_INHERITED : NULL;
     uint8_t a = 0;
     if ((o->obj_flags & JS_OBJ_ATTRS) && js_is_string(key)) {
-        JsString *k = to_prop_key(ctx, key);
+        bool absent;
+        JsString *k = lookup_key(ctx, key, &absent);
         if (k) {
             bool found;
             if (js_is_accessor(js_map_get(&o->props, k, &found)))
@@ -1677,11 +1731,12 @@ static JsPropStatus has_property(JsContext *ctx, JsValue base, JsValue key,
             return JS_PROP_OK;
         }
     }
-    JsString *k = to_prop_key(ctx, key);
-    if (!k)
+    bool absent, found = false;
+    JsString *k = lookup_key(ctx, key, &absent); /* absent: no map has it, nothing made */
+    if (!k && !absent)
         return JS_PROP_OOM;
-    bool found;
-    js_map_get(&o->props, k, &found);
+    if (k)
+        js_map_get(&o->props, k, &found);
     if (found) {
         *out = true;
         return JS_PROP_OK;
@@ -1693,7 +1748,8 @@ static JsPropStatus has_property(JsContext *ctx, JsValue base, JsValue key,
             *out = true;
             return JS_PROP_OK;
         }
-        js_map_get(&po->props, k, &found);
+        if (k)
+            js_map_get(&po->props, k, &found);
         if (found) {
             *out = true;
             return JS_PROP_OK;
@@ -1703,7 +1759,7 @@ static JsPropStatus has_property(JsContext *ctx, JsValue base, JsValue key,
             return JS_PROP_OOM;
     }
     if (js_is_function(proto) || js_is_promise(proto)) /* the chain goes on through one */
-        return cell_has_property(ctx, proto, js_value_from_cell(&k->gc), out);
+        return cell_has_property(ctx, proto, k ? js_value_from_cell(&k->gc) : key, out);
     return JS_PROP_OK;
 }
 

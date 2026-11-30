@@ -569,12 +569,70 @@ static void test_set_limit(void) {
     world_close(&w, "set_limit");
 }
 
+/* Reads make no key: a number key is looked up by its digits (it used to build the string, garbage
+ * at once), and a key no object has is not put into the atom table. Measured from inside the run,
+ * with collections out of the way, as the bytes the engine's data asks for. */
+static JsVm *bytes_vm;
+static bool native_bytes(JsContext *ctx, JsValue this_val, const JsValue *args, int argc, JsValue *result) {
+    (void)ctx; (void)this_val; (void)args; (void)argc;
+    *result = js_number((double)js_vm_allocated_bytes(bytes_vm));
+    return true;
+}
+
+static double read_growth(const char *loop) {
+    JsVmConfig cfg = {0};
+    cfg.gc_threshold = (size_t)1 << 30; /* no collection during the loop */
+    JsVm *vm = js_vm_new(&cfg);
+    JsContext *ctx = js_context_new(vm);
+    bytes_vm = vm;
+    static const uint16_t name[] = { 'b', 'y', 't', 'e', 's' };
+    js_register_native(ctx, name, 5, native_bytes, NULL);
+    char src[1024];
+    snprintf(src, sizeof src,
+             "const o = { 0: 'a', 1: 'b', 2: 'c', 3: 'd', x: 1 }; const f = function () {}; f[1] = 2;"
+             "let s = 0; for (let i = 0; i < 1000; i++) { %s }" /* warm: the fiber and its frames */
+             "const b0 = bytes(); for (let i = 0; i < 100000; i++) { %s } globalThis.grew = bytes() - b0;",
+             loop, loop);
+    World w = { .vm = vm, .ctx = ctx };
+    JsValue v = js_undefined();
+    js_gc_protect(vm, &v);
+    double grew = -1;
+    if (run(&w, src, &v) == RAN) {
+        static const uint16_t g[] = { 'g', 'r', 'e', 'w' };
+        JsValue gv = js_object_get(vm, js_context_globals(ctx), js_atom(vm, g, 4));
+        grew = js_is_number(gv) ? js_get_number(gv) : -1;
+    }
+    js_gc_unprotect(vm, &v);
+    js_vm_free(vm);
+    return grew;
+}
+
+static void test_reads_make_no_key(void) {
+    static const char *const loops[] = {
+        "s += o[i & 3] === undefined ? 0 : 1;",       /* number keys it has */
+        "s += o[i + 10] === undefined ? 0 : 1;",      /* number keys nothing has */
+        "s += (i + 10) in o ? 1 : 0;",                /* the same through `in` */
+        "s += o[1.5] === undefined ? 0 : 1;",         /* a fraction */
+        "s += f[1] + (f[i + 10] === undefined ? 0 : 1);", /* a function's */
+        "s += (5)[i] === undefined ? 0 : 1;",         /* a primitive's */
+    };
+    for (size_t i = 0; i < sizeof loops / sizeof loops[0]; i++) {
+        double grew = read_growth(loops[i]);
+        checks_run++;
+        if (grew < 0 || grew > 64 * 1024) { /* the string per read was 3+ MB over 100000 reads */
+            checks_failed++;
+            fprintf(stderr, "FAIL reads allocate: %.0f bytes over 100000 reads of `%s`\n", grew, loops[i]);
+        }
+    }
+}
+
 int main(void) {
     test_reserve();
     test_every_limit();
     test_caught();
     test_frames();
     test_set_limit();
+    test_reads_make_no_key();
     if (checks_failed) {
         fprintf(stderr, "%d of %d oom checks FAILED\n", checks_failed, checks_run);
         return 1;
