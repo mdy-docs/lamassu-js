@@ -146,6 +146,15 @@ static void host_done(Host *h) {
     free(h->blocks);
 }
 
+/* The empty pages the pool holds, counted: what the VM keeps as it goes (JsVm.pool_spare, the room
+ * the collector's pacing under a heap limit counts on) */
+static bool spare_counted(JsVm *vm) {
+    size_t spare = 0;
+    for (uint32_t i = 0; i < vm->pool_index_n; i++)
+        spare += (size_t)__builtin_popcount(vm->pool_index[i]->empty) * PAGE;
+    return vm->pool_spare == spare;
+}
+
 static unsigned char pattern(size_t size, size_t n) {
     return (unsigned char)(size * 31 + n * 7 + 1);
 }
@@ -194,6 +203,7 @@ static void test_blocks(size_t lead) {
     CHECK(whole);
     CHECK(js_vm_allocated_bytes(vm) == asked0 + asked);
     CHECK(js_vm_held_bytes(vm) == h.live);
+    CHECK(spare_counted(vm));
     CHECK(h.smallest > JS_POOL_MAX); /* the host is asked for the VM, chunks, their index and large blocks */
 
     /* A block grows in place while its class holds it, and moves with its contents after */
@@ -232,11 +242,13 @@ static void test_blocks(size_t lead) {
     CHECK(whole);
     CHECK(js_vm_allocated_bytes(vm) == asked0);
     CHECK(js_vm_held_bytes(vm) == h.live);
+    CHECK(spare_counted(vm));
     /* The chunks stand empty: the second collection to find them so gives them back. (Not under
      * the address sanitizer, where the freed blocks are kept out of use for a while.) */
     js_gc_collect(vm);
     js_gc_collect(vm);
     CHECK(js_vm_held_bytes(vm) == h.live);
+    CHECK(spare_counted(vm));
 #if !JS_ASAN
     /* and the index of chunks keeps the size it grew to */
     CHECK(js_vm_held_bytes(vm) == held0 - index0 + vm->pool_index_cap * sizeof *vm->pool_index);
@@ -305,6 +317,7 @@ static void test_limit(size_t lead) {
     size_t na = fill(vm, 32, &a);
     CHECK(na * 32 > room * 3 / 4); /* most of the room is blocks, not the pool's own */
     CHECK(js_vm_held_bytes(vm) == h.live && h.live <= limit);
+    CHECK(spare_counted(vm));
     /* Another size gets what a page already of that size has left, which is nothing unless one
      * of the VM's own blocks opened such a page (none does where a pointer is 8 bytes, one does
      * where it is 4), and nothing from the host */
@@ -318,11 +331,13 @@ static void test_limit(size_t lead) {
     nb = fill(vm, 48, &b); /* the same pages, another size */
     CHECK(nb * 48 > room * 3 / 4);
     CHECK(js_vm_held_bytes(vm) == h.live && h.live <= limit);
+    CHECK(spare_counted(vm));
     CHECK(drain(vm, 48, b, nb));
     /* nothing but empty chunks stands between the limit and a block of nearly all the room */
     unsigned char *big = js_realloc_raw(vm, NULL, 0, room - CHUNK_MAX);
     CHECK(big != NULL);
     CHECK(js_vm_held_bytes(vm) == h.live && h.live <= limit);
+    CHECK(spare_counted(vm));
     js_realloc_raw(vm, big, room - CHUNK_MAX, 0);
 
     /* No room for a chunk, and none in the pages the VM's own blocks had left open */
@@ -343,6 +358,7 @@ static void test_limit(size_t lead) {
     CHECK(js_realloc_raw(vm, large, 1000, 8000) == NULL); /* less than a chunk is left */
     CHECK(holds(large, 0x71, 1000));
     CHECK(js_vm_held_bytes(vm) == h.live && h.live <= limit);
+    CHECK(spare_counted(vm));
     js_realloc_raw(vm, kept, 64, 0); /* a block of 208 bytes given back is no place for one of 64 */
     CHECK(js_realloc_raw(vm, large, 1000, 64) == NULL);
     kept = js_realloc_raw(vm, NULL, 0, 16); /* nor one of 16, with no page of that size open */
@@ -357,6 +373,7 @@ static void test_limit(size_t lead) {
     CHECK(drain(vm, 64, c, nc));
     CHECK(drain(vm, 200, d, nd));
     CHECK(js_vm_held_bytes(vm) == h.live);
+    CHECK(spare_counted(vm));
     CHECK(h.worst <= limit);
     js_vm_free(vm);
     host_done(&h);
@@ -431,6 +448,7 @@ static void test_runs(size_t lead) {
         js_realloc_raw(vm, r, 4000, 0);
     }
     CHECK(js_vm_held_bytes(vm) == h.live);
+    CHECK(spare_counted(vm));
 
     /* Placement: chunk X emptied, chunk Y half emptied; as many small blocks again as Y has room
      * for all go to Y, and X stays empty */
@@ -514,6 +532,7 @@ static void test_runs(size_t lead) {
         }
         CHECK(made * size > whole + room / 4); /* the rest from pages between those kept */
         CHECK(js_vm_held_bytes(vm) == h.live && h.worst <= limit);
+        CHECK(spare_counted(vm));
         bool whole_blocks = true;
         for (size_t i = 0; i < made; i++) {
             if (!holds(m[i], 0x40 + (int)(i & 15), size))
@@ -608,6 +627,7 @@ static void test_release(void) {
     CHECK(RAN == run(ctx, "globalThis.keep = null;"));
     js_gc_collect(vm);
     CHECK(js_vm_held_bytes(vm) == w.live);
+    CHECK(spare_counted(vm));
 #if !JS_ASAN
     /* over a megabyte of strings of every small size, out of the pages the objects left */
     size_t handed = w.handed;
@@ -620,6 +640,7 @@ static void test_release(void) {
     js_gc_collect(vm);
     js_gc_collect(vm);
     CHECK(js_vm_held_bytes(vm) == w.live);
+    CHECK(spare_counted(vm));
 #if !JS_ASAN
     CHECK(js_vm_held_bytes(vm) < held0 + (full - held0) / 8);
 #endif

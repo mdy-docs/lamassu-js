@@ -560,23 +560,33 @@ void js_gc_collect(JsVm *vm) {
     size_t want = (vm->bytes_live + vm->external_bytes) * 2;
     vm->gc_threshold = want > vm->gc_threshold_init ? want : vm->gc_threshold_init;
     /* the sweep's small blocks went back to the pool: its idle chunks go on to the host */
-    size_t spare = js_pool_trim(vm);
-    if (vm->heap_limit) {
-        /* Under a heap limit a block that grows is refused when there is no room, without a
-         * collection (see realloc_impl), so garbage must not be left to fill the room: the next
-         * cycle comes when half of what is free now has been used. Close to the limit that is
-         * a collection every few cells, each of which is charged what it marks (gc_done): a
-         * script that works in the last of its heap pays for it. The step had a floor once, a
-         * thirty-second of the limit, because nothing paid; with less than that free the limit
-         * was then met before the threshold, and a block was refused for want of room that
-         * garbage was standing in. */
-        size_t used = vm->bytes_held - spare;
-        size_t step = (vm->heap_limit > used ? vm->heap_limit - used : 0) / 2;
-        size_t now = vm->bytes_live + vm->external_bytes;
-        if (vm->gc_threshold - now > step)
-            vm->gc_threshold = now + step;
-    }
+    js_pool_trim(vm);
+    js_gc_pace(vm);
     gc_done(vm);
+}
+
+/*
+ * Under a heap limit a block that grows is refused when there is no room, without a collection
+ * (see realloc_impl), so garbage must not be left to fill the room: the next cycle comes when
+ * half of what is free now has been used. Close to the limit that is a collection every few
+ * cells, each of which is charged what it marks (gc_done): a script that works in the last of
+ * its heap pays for it. The step had a floor once, a thirty-second of the limit, because nothing
+ * paid; with less than that free the limit was then met before the threshold, and a block was
+ * refused for want of room that garbage was standing in.
+ *
+ * Where a collection ends, and where the limit is set (js_vm_set_heap_limit). It only brings
+ * the next cycle nearer, and by the room there is and not by the limit, so that with nothing
+ * used since it was last done it changes nothing: a host that sets the limit after every call
+ * it makes is not given a collection for each. A cycle already due stays due.
+ */
+void js_gc_pace(JsVm *vm) {
+    if (!vm->heap_limit)
+        return;
+    size_t used = vm->bytes_held - vm->pool_spare; /* the pool's empty pages are room */
+    size_t step = (vm->heap_limit > used ? vm->heap_limit - used : 0) / 2;
+    size_t now = vm->bytes_live + vm->external_bytes;
+    if (vm->gc_threshold > now && vm->gc_threshold - now > step)
+        vm->gc_threshold = now + step;
 }
 
 bool js_gc_maybe(JsVm *vm) {

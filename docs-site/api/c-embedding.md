@@ -98,7 +98,10 @@ exceeded`. Both are compile-time constants (`JS_MAX_FRAMES`,
 from a native while one is running (on the VM's thread). A host whose own
 buffers share one memory budget with the engine lowers the engine's share as
 its own grow; a limit below what the VM already holds frees nothing and refuses
-its next growth.
+its next growth. It can be set as often as the host's share changes, after
+every native call if need be: the collector brings its next cycle nearer only
+by the room the new limit takes away, so setting the same limit again costs
+nothing.
 
 `heap_limit` is checked before each allocation, so the total never exceeds it,
 and it covers bulk allocations (property maps, array element buffers, fiber

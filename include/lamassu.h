@@ -142,7 +142,8 @@ size_t js_vm_held_bytes(const JsVm *vm);
  * whose own memory shares one budget with the VM's, so the VM's share can shrink as the host's grows.
  * A limit below what the VM already holds frees nothing; it refuses the VM's next growth, which
  * collects first as a refusal under any limit does. Callable between runs and while the VM runs (from
- * a native), on the VM's own thread only.
+ * a native), on the VM's own thread only, and as often as the host's share changes: the collector
+ * runs sooner only for the room that has gone, so a limit set again costs no collection.
  */
 void   js_vm_set_heap_limit(JsVm *vm, size_t bytes);
 size_t js_vm_heap_limit(const JsVm *vm);

@@ -1089,6 +1089,7 @@ struct JsVm {
     struct JsPoolChunk **pool_index; /* every chunk of pages had from the host, by address */
     uint32_t pool_index_n, pool_index_cap;
     uint32_t pool_pages; /* pages in those chunks */
+    size_t pool_spare;   /* and the bytes of the empty ones: held, and room (js_gc_pace) */
 #if JS_ASAN
     void *pool_q_head, *pool_q_tail; /* freed blocks kept out of use for a while, oldest first */
     size_t pool_q_bytes;
@@ -1351,8 +1352,8 @@ void *js_realloc_raw(JsVm *vm, void *ptr, size_t old_size, size_t new_size);
  * and mark stack. See the rationale on the definition in js_vm.c. */
 void *js_realloc_internal(JsVm *vm, void *ptr, size_t old_size, size_t new_size);
 /* After a collection: chunks of the small-block pool that have stood empty since the one before
- * go back to the host. Gives the bytes of the empty pages it still holds. */
-size_t js_pool_trim(JsVm *vm);
+ * go back to the host. The empty pages it still holds are JsVm.pool_spare bytes. */
+void js_pool_trim(JsVm *vm);
 
 /* Root slots reserved up front, while memory is still plentiful, so ordinary
  * nesting never has to grow the array mid-operation. */
@@ -1365,6 +1366,7 @@ JsGcCell *js_gc_new_cell(JsVm *vm, JsGcKind kind, size_t size);
 JsGcCell *js_gc_new_cell_quiet(JsVm *vm, JsGcKind kind, size_t size); /* never collects */
 struct JsTrace *js_raise_trace(JsContext *ctx);
 bool js_gc_maybe(JsVm *vm); /* true when it collected */
+void js_gc_pace(JsVm *vm);  /* under a heap limit: the next cycle no later than the room allows */
 /* The safe points that make no cell (js_gc.c): where an operation that may need a block starts
  * (gc_stress collects), the collection for a block the heap limit refused (true: try again),
  * what to call when it is refused again, and the three for one block */

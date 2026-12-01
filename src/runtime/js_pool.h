@@ -247,6 +247,7 @@ static bool pool_find(const JsVm *vm, uint32_t k, JsPoolChunk **ch_out, uint32_t
 /* N pages from AT in CH are taken. */
 static void pool_take_pages(JsVm *vm, JsPoolChunk *ch, uint32_t at, uint32_t n) {
     ch->empty &= ~pool_bits(at, n);
+    vm->pool_spare -= (size_t)n * JS_POOL_PAGE;
     ch->idle = false;
     pool_relist(vm, ch);
 }
@@ -258,6 +259,7 @@ static void pool_give_pages(JsVm *vm, JsPoolChunk *ch, uint32_t at, uint32_t n) 
         JS_POOL_POISON((char *)pool_chunk_page(ch, i) + JS_POOL_HEAD, JS_POOL_PAGE - JS_POOL_HEAD);
     }
     ch->empty |= pool_bits(at, n);
+    vm->pool_spare += (size_t)n * JS_POOL_PAGE;
     pool_relist(vm, ch);
 }
 
@@ -355,6 +357,7 @@ static bool pool_grow(JsVm *vm) {
     vm->pool_index[i] = ch;
     vm->pool_index_n++;
     vm->pool_pages += n;
+    vm->pool_spare += (size_t)n * JS_POOL_PAGE;
     vm->bytes_held += pool_chunk_bytes(n);
     for (uint32_t p = 0; p < n; p++)
         JS_POOL_POISON((char *)pool_chunk_page(ch, p) + JS_POOL_HEAD, JS_POOL_PAGE - JS_POOL_HEAD);
@@ -371,6 +374,7 @@ static void pool_drop(JsVm *vm, uint32_t i) {
     memmove(vm->pool_index + i, vm->pool_index + i + 1, (vm->pool_index_n - i - 1) * sizeof ch);
     vm->pool_index_n--;
     vm->pool_pages -= pages;
+    vm->pool_spare -= (size_t)__builtin_popcount(ch->empty) * JS_POOL_PAGE;
     vm->bytes_held -= pool_chunk_bytes(pages);
     JS_POOL_UNPOISON(base, pool_chunk_bytes(pages));
     vm->realloc_fn(vm->alloc_ud, base, pool_chunk_bytes(pages), 0); /* the header goes with it */
@@ -598,21 +602,16 @@ static void pool_release(JsVm *vm) {
     }
 }
 
-size_t js_pool_trim(JsVm *vm) {
-    size_t empty = 0;
+void js_pool_trim(JsVm *vm) {
     for (uint32_t i = vm->pool_index_n; i-- > 0;) {
         JsPoolChunk *ch = vm->pool_index[i];
         if (ch->empty != pool_all(ch->pages))
             ch->idle = false;
         else if (!ch->idle)
             ch->idle = true;
-        else {
+        else
             pool_drop(vm, i);
-            continue;
-        }
-        empty += (size_t)__builtin_popcount(ch->empty) * JS_POOL_PAGE;
     }
-    return empty;
 }
 
 /* ---- realloc ---- */

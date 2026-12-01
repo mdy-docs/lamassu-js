@@ -201,9 +201,12 @@ size_t js_vm_held_bytes(const JsVm *vm) {
 
 void js_vm_set_heap_limit(JsVm *vm, size_t bytes) {
     vm->heap_limit = bytes;
-    /* as js_vm_new paces a limited VM: the next collection before half the room is gone */
-    if (bytes && vm->gc_threshold > bytes / 2)
-        vm->gc_threshold = bytes / 2;
+    /* The collector paced itself by the room the old limit left: by what this one leaves, as
+     * at the end of a collection. Not by the limit alone (half of it, as js_vm_new starts a VM
+     * that holds nothing): with more than half of it live that was a cycle due at once, which
+     * paced the next above half the limit again, and so a collection of the whole heap for
+     * every call from a host that sets its share after each of its own allocations. */
+    js_gc_pace(vm);
 }
 
 size_t js_vm_heap_limit(const JsVm *vm) {

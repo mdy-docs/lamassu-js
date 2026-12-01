@@ -542,6 +542,21 @@ static bool lower_limit(JsContext *ctx, JsValue this_val, const JsValue *args, i
     return true;
 }
 
+/* A host whose own memory comes out of the VM's share sets the limit after each of its calls: the
+ * same one, or one a little lower. A collection since the call before moved the threshold from
+ * where that call left it. */
+static size_t share_step, share_calls, share_collections, share_threshold;
+static bool set_share(JsContext *ctx, JsValue this_val, const JsValue *args, int argc, JsValue *result) {
+    (void)ctx; (void)this_val; (void)args; (void)argc;
+    if (share_calls++ && limit_vm->gc_threshold != share_threshold)
+        share_collections++;
+    limit_to -= share_step;
+    js_vm_set_heap_limit(limit_vm, limit_to);
+    share_threshold = limit_vm->gc_threshold;
+    *result = js_undefined();
+    return true;
+}
+
 static void test_set_limit(void) {
     World w;
     CHECK(world_open(&w, 0, false));
@@ -567,6 +582,69 @@ static void test_set_limit(void) {
     js_gc_unprotect(w.vm, &fn);
     js_gc_unprotect(w.vm, &v);
     world_close(&w, "set_limit");
+}
+
+/* Setting the limit paces the collector by the room left, as the end of a collection does, and
+ * not by the limit: with more than half the limit live, half the limit is a threshold already
+ * passed, a collection at the next safe point, and the one after it paced above half the limit
+ * again. A host that set its share after every call had the whole heap collected for each (a
+ * build of 0.3 s took 19). */
+static void test_set_limit_paces(void) {
+    World w;
+    CHECK(world_open(&w, 0, false));
+    JsValue v = js_undefined();
+    js_gc_protect(w.vm, &v);
+    CHECK(run(&w, "const a = []; for (let i = 0; i < 100000; i++) a.push('x' + i); globalThis.keep = a;", &v) == RAN);
+    js_gc_collect(w.vm);
+    js_gc_collect(w.vm); /* twice: the chunks the first left empty go back at the second */
+    size_t has = js_vm_held_bytes(w.vm), live = w.vm->bytes_live + w.vm->external_bytes;
+    size_t limit = has + has / 8;
+    CHECK(live > limit / 2); /* what this is about: most of the limit is live */
+    /* no collection is due for it, and one is before the room is gone */
+    js_vm_set_heap_limit(w.vm, limit);
+    size_t paced = w.vm->gc_threshold;
+    CHECK(paced > live);
+    CHECK(paced <= live + (limit - (has - w.vm->pool_spare)) / 2);
+    /* again with nothing used since: nothing changes; a higher limit does not put the cycle off */
+    js_vm_set_heap_limit(w.vm, limit);
+    CHECK(w.vm->gc_threshold == paced);
+    js_vm_set_heap_limit(w.vm, limit * 2);
+    CHECK(w.vm->gc_threshold == paced);
+    /* less room brings it nearer, and no room makes it due: at once, and not twice */
+    js_vm_set_heap_limit(w.vm, limit - has / 16);
+    CHECK(w.vm->gc_threshold < paced && w.vm->gc_threshold > live);
+    js_vm_set_heap_limit(w.vm, 1);
+    CHECK(w.vm->gc_threshold == live);
+    js_vm_set_heap_limit(w.vm, 1);
+    CHECK(w.vm->gc_threshold == live);
+    js_vm_set_heap_limit(w.vm, 0); /* lifted: the cycle stays where it was put */
+    CHECK(w.vm->gc_threshold == live);
+    js_gc_collect(w.vm);
+
+    /* from inside a run, after every call: the same limit, then one that falls a little each time */
+    JsValue fn = js_native_new(w.ctx, "share", set_share, NULL);
+    js_gc_protect(w.vm, &fn);
+    static const uint16_t SHARE[] = { 's', 'h', 'a', 'r', 'e' };
+    CHECK(js_object_set(w.vm, js_context_globals(w.ctx), js_atom(w.vm, SHARE, 5), fn));
+    limit_vm = w.vm;
+    for (size_t step = 0; step <= 64; step += 64) {
+        js_gc_collect(w.vm);
+        js_gc_collect(w.vm);
+        has = js_vm_held_bytes(w.vm);
+        limit_to = has + has / 8;
+        share_step = step;
+        share_calls = share_collections = 0;
+        CHECK(w.vm->bytes_live + w.vm->external_bytes > limit_to / 2);
+        CHECK(run(&w, "let s = 0; for (let i = 0; i < 300; i++) { share(); s += [i, i].length; } if (s !== 600) throw new Error('s');", &v) == RAN);
+        CHECK(share_calls == 300);
+        if (share_collections > 1)
+            fprintf(stderr, "  set_limit_paces: %zu collections in 300 calls (step %zu)\n", share_collections, step);
+        CHECK(share_collections <= 1); /* was one for each */
+        js_vm_set_heap_limit(w.vm, 0);
+    }
+    js_gc_unprotect(w.vm, &fn);
+    js_gc_unprotect(w.vm, &v);
+    world_close(&w, "set_limit_paces");
 }
 
 /* Reads make no key: a number key is looked up by its digits (it used to build the string, garbage
@@ -632,6 +710,7 @@ int main(void) {
     test_caught();
     test_frames();
     test_set_limit();
+    test_set_limit_paces();
     test_reads_make_no_key();
     if (checks_failed) {
         fprintf(stderr, "%d of %d oom checks FAILED\n", checks_failed, checks_run);
