@@ -704,6 +704,98 @@ static void test_reads_make_no_key(void) {
     }
 }
 
+/* The text of a message or a stack is put together in the VM's own memory: a block from the
+ * embedder's allocator, counted against the heap limit (it was libc's, which a wasm host's limit
+ * and a custom allocator never saw). Reading the stack of an error with a long message holds, at
+ * its highest, the error's text, the block it is put together in and the string made of it: three
+ * times the message, where the allocator used to see two. */
+typedef struct {
+    long now, peak;
+} PeakAlloc;
+
+static void *peak_realloc(void *ud, void *ptr, size_t old_size, size_t new_size) {
+    PeakAlloc *pa = ud;
+    if (new_size == 0) {
+        if (ptr)
+            pa->now -= (long)old_size;
+        free(ptr);
+        return NULL;
+    }
+    void *p = realloc(ptr, new_size);
+    if (!p)
+        return NULL;
+    pa->now += (long)new_size - (long)old_size;
+    if (pa->now > pa->peak)
+        pa->peak = pa->now;
+    return p;
+}
+
+static PeakAlloc *marked;
+static long marked_at;
+static bool native_mark(JsContext *ctx, JsValue this_val, const JsValue *args, int argc, JsValue *result) {
+    (void)ctx; (void)this_val; (void)args; (void)argc;
+    marked_at = marked->peak = marked->now;
+    *result = js_undefined();
+    return true;
+}
+
+static void test_text_is_counted(void) {
+    enum { UNITS = 1 << 20 };
+    PeakAlloc pa = {0, 0};
+    JsVmConfig cfg = {0};
+    cfg.realloc_fn = peak_realloc;
+    cfg.alloc_ud = &pa;
+    cfg.gc_threshold = (size_t)1 << 30; /* no collection in between */
+    JsVm *vm = js_vm_new(&cfg);
+    JsContext *ctx = js_context_new(vm);
+    marked = &pa;
+    static const uint16_t name[] = { 'm', 'a', 'r', 'k' };
+    js_register_native(ctx, name, 4, native_mark, NULL);
+    World w = { .vm = vm, .ctx = ctx };
+    JsValue v = js_undefined();
+    js_gc_protect(vm, &v);
+    CHECK(run(&w, "const e = new Error('x'.repeat(1 << 20)); mark(); globalThis.n = e.stack.length;", &v) == RAN);
+    static const uint16_t nn[] = { 'n' };
+    JsValue n = js_object_get(vm, js_context_globals(ctx), js_atom(vm, nn, 1));
+    CHECK(js_is_number(n) && js_get_number(n) > UNITS);
+    long rose = pa.peak - marked_at;
+    checks_run++;
+    if (rose < 3L * UNITS * 2) {
+        checks_failed++;
+        fprintf(stderr, "FAIL a stack's text is put together outside the allocator: it saw %ld bytes more, of %ld\n",
+                rose, 3L * UNITS * 2);
+    }
+    js_gc_unprotect(vm, &v);
+    js_vm_free(vm);
+    CHECK(pa.now == 0); /* and every block of it given back at the size it was asked for */
+
+    /* under a limit the text there is no room for is an out of memory, not memory beyond it */
+    World lw;
+    size_t floor = context_floor();
+    CHECK(world_open(&lw, floor + 7 * (size_t)UNITS, false)); /* room for three of the message and not four */
+    v = js_undefined();
+    js_gc_protect(lw.vm, &v);
+    CHECK(run(&lw, "const e = new Error('x'.repeat(1 << 20)); let r; try { r = e.stack.length; } catch (x) { r = String(x); } globalThis.r = r;", &v) == RAN);
+    static const uint16_t rn[] = { 'r' };
+    char text[512];
+    CHECK(text_of(lw.ctx, js_object_get(lw.vm, js_context_globals(lw.ctx), js_atom(lw.vm, rn, 1)), text, sizeof text));
+    CHECK(strcmp(text, "Error: out of memory") == 0);
+    js_gc_unprotect(lw.vm, &v);
+    world_close(&lw, "text under a limit");
+
+    /* a message with what it names in it: js_error_fmt's blocks, balanced (world_close) */
+    World fw;
+    CHECK(world_open(&fw, 0, true));
+    v = js_undefined();
+    js_gc_protect(fw.vm, &v);
+    CHECK(run(&fw, "let r = ''; for (let i = 0; i < 20; i++) { try { ({ a: 1 })['k'.repeat(i * 30)](); } catch (e) { r += e.message.length + ','; } }"
+                   "try { null.x; } catch (e) { r += e.message; } globalThis.r = r;", &v) == RAN);
+    CHECK(text_of(fw.ctx, js_object_get(fw.vm, js_context_globals(fw.ctx), js_atom(fw.vm, rn, 1)), text, sizeof text));
+    CHECK(strstr(text, "Cannot read properties of null (reading 'x')") != NULL);
+    js_gc_unprotect(fw.vm, &v);
+    world_close(&fw, "formatted messages");
+}
+
 int main(void) {
     test_reserve();
     test_every_limit();
@@ -712,6 +804,7 @@ int main(void) {
     test_set_limit();
     test_set_limit_paces();
     test_reads_make_no_key();
+    test_text_is_counted();
     if (checks_failed) {
         fprintf(stderr, "%d of %d oom checks FAILED\n", checks_failed, checks_run);
         return 1;

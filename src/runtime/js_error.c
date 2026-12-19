@@ -222,32 +222,52 @@ JsErrorCause js_error_cause(JsContext *ctx, JsValue error) {
 #define FMT_MAX_ARGS 6
 #define FMT_MAX_PIECE 120
 
+/* Text being put together. Its block is the VM's (js_realloc_raw: the embedder's allocator, counted
+ * against the heap limit, as a message or a stack of any length must be) and is given back with
+ * fb_free. Growing it never collects, so a piece may be the characters of a string nothing roots. */
 typedef struct {
+    JsVm *vm;
     uint16_t *u;
     size_t n, cap;
     bool oom;      /* stopped: out of memory, or too_long */
     bool too_long; /* stopped because the text would pass JS_MAX_STRING_UNITS */
 } FmtBuf;
 
-static void fb_units(FmtBuf *b, const uint16_t *u, size_t n) {
-    if (b->oom || n == 0) /* an empty piece: nothing to copy (u or b->u may be NULL) */
-        return;
+static void fb_free(FmtBuf *b) {
+    if (b->u)
+        js_realloc_raw(b->vm, b->u, b->cap * sizeof *b->u, 0);
+    b->u = NULL;
+    b->n = b->cap = 0;
+}
+
+/* Room for N more units. SAFE: a GC safe point (a block the heap limit refuses is asked for again
+ * after a collection), for where everything the caller still reads is rooted. */
+static bool fb_reserve(FmtBuf *b, size_t n, bool safe) {
+    if (b->oom)
+        return false;
     if (n > JS_MAX_STRING_UNITS - b->n) { /* n stays <= the cap */
         b->oom = b->too_long = true;
-        return;
+        return false;
     }
     if (b->n + n > b->cap) {
         size_t cap = b->cap ? b->cap : 64;
         while (cap < b->n + n)
             cap *= 2;
-        uint16_t *nu = realloc(b->u, cap * sizeof *nu);
+        uint16_t *nu = safe ? js_realloc_safe(b->vm, b->u, b->cap * sizeof *nu, cap * sizeof *nu)
+                            : js_realloc_raw(b->vm, b->u, b->cap * sizeof *nu, cap * sizeof *nu);
         if (!nu) {
             b->oom = true;
-            return;
+            return false;
         }
         b->u = nu;
         b->cap = cap;
     }
+    return true;
+}
+
+static void fb_units(FmtBuf *b, const uint16_t *u, size_t n) {
+    if (n == 0 || !fb_reserve(b, n, false)) /* an empty piece: nothing to copy (u or b->u may be NULL) */
+        return;
     memcpy(b->u + b->n, u, n * sizeof *u);
     b->n += n;
 }
@@ -346,6 +366,8 @@ JsValue js_error_fmt(JsContext *ctx, const char *fmt, ...) {
     /* First the arguments that need no allocation are copied out (text, strings), so the
      * conversions of %v values below, which allocate and may collect, cannot free them. */
     FmtBuf pieces[FMT_MAX_ARGS] = {{0}};
+    for (int i = 0; i < FMT_MAX_ARGS; i++)
+        pieces[i].vm = vm;
     JsValue values[FMT_MAX_ARGS];
     char kinds[FMT_MAX_ARGS];
     int nargs = 0;
@@ -450,7 +472,14 @@ JsValue js_error_fmt(JsContext *ctx, const char *fmt, ...) {
     for (int i = 0; i < nargs; i++)
         js_gc_unprotect(vm, &values[i]);
 
-    FmtBuf out = {0};
+    /* The whole text at once, as a safe point: the pieces are blocks of their own by now, and what
+     * the caller passed is the caller's to have rooted, as for the conversions above. */
+    FmtBuf out = {.vm = vm};
+    size_t whole = strlen(fmt);
+    for (int i = 0; i < nargs; i++)
+        whole += pieces[i].n;
+    if (whole <= JS_MAX_STRING_UNITS)
+        fb_reserve(&out, whole, true);
     int arg = 0;
     for (const char *f = fmt; *f; f++) {
         if (*f == '%' && f[1] == '%') {
@@ -471,7 +500,7 @@ JsValue js_error_fmt(JsContext *ctx, const char *fmt, ...) {
         }
     }
     for (int i = 0; i < nargs; i++)
-        free(pieces[i].u);
+        fb_free(&pieces[i]);
     JsValue r;
     if (out.too_long) { /* a message past the string length limit: V8's RangeError in its place */
         JsString *s = js_ascii_cell(vm, JS_STRING_LENGTH_ERROR);
@@ -482,7 +511,7 @@ JsValue js_error_fmt(JsContext *ctx, const char *fmt, ...) {
         JsString *s = js_string_cell_new(vm, out.u, (uint32_t)out.n);
         r = s ? js_error_from_cell(ctx, s) : js_oom_error(ctx);
     }
-    free(out.u);
+    fb_free(&out);
     return r;
 }
 
@@ -505,13 +534,14 @@ JsValue js_error_new_utf16(JsContext *ctx, JsErrorKind kind, const uint16_t *mes
 
 JsValue js_error_new_ascii(JsContext *ctx, JsErrorKind kind, const char *message) {
     size_t n = strlen(message);
-    uint16_t *u = malloc((n ? n : 1) * sizeof *u);
+    size_t size = (n ? n : 1) * sizeof(uint16_t);
+    uint16_t *u = js_realloc_safe(ctx->vm, NULL, 0, size); /* the VM's block, as the string is */
     if (!u)
         return js_undefined();
     for (size_t i = 0; i < n; i++)
         u[i] = (uint16_t)(unsigned char)message[i];
     JsValue v = js_error_new_utf16(ctx, kind, u, n);
-    free(u);
+    js_realloc_raw(ctx->vm, u, size, 0);
     return v;
 }
 
@@ -962,7 +992,9 @@ static JsString *stack_text(JsContext *ctx, JsValue o, const JsErrorFrame *frame
         return NULL;
     JsValue hv = js_value_from_cell(&head->gc);
     js_gc_protect(ctx->vm, &hv);
-    FmtBuf b = {0};
+    FmtBuf b = {.vm = ctx->vm};
+    /* the head at once, as a safe point: it is rooted, and O and the frames are the caller's */
+    fb_reserve(&b, head->length, true);
     fb_cell_str(&b, head);
     for (uint32_t i = 0; i < n; i++) {
         fb_ascii(&b, "\n    at ", 8);
@@ -970,7 +1002,7 @@ static JsString *stack_text(JsContext *ctx, JsValue o, const JsErrorFrame *frame
     }
     js_gc_unprotect(ctx->vm, &hv);
     JsString *s2 = b.oom ? NULL : js_string_cell_new(ctx->vm, b.u, b.n);
-    free(b.u);
+    fb_free(&b);
     if (b.too_long) /* V8 throws it from the stack read too */
         js_set_error(ctx, js_error_from_ascii(ctx, JS_STRING_LENGTH_ERROR));
     return s2;
@@ -1035,10 +1067,10 @@ static JsValue callsite_record(JsContext *ctx, const JsErrorFrame *fr) {
     ok = ok && js_array_append(vm, rec, js_bool(construct));
     ok = ok && js_array_append(vm, rec, js_bool((fr->flags & JS_EF_ASYNC) != 0));
     if (ok) {
-        FmtBuf b = {0};
+        FmtBuf b = {.vm = vm};
         frame_text(ctx, &b, fr);
         JsString *t = b.oom ? NULL : js_string_cell_new(vm, b.u, b.n);
-        free(b.u);
+        fb_free(&b);
         if (b.too_long)
             js_set_error(ctx, js_error_from_ascii(ctx, JS_STRING_LENGTH_ERROR));
         JsValue t_v = t ? js_value_from_cell(&t->gc) : js_undefined();
