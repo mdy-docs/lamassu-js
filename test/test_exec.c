@@ -1659,6 +1659,90 @@ static void test_discard_jobs(void) {
     js_vm_free(vm);
 }
 
+/* js_discard_jobs from inside a drain does nothing: the jobs running are not on the queue, and the
+ * queue is the one the drain is walking. A native a job calls gets 0 and every job still runs. */
+static size_t discarded_inside = 99;
+static bool native_discard_now(JsContext *ctx, JsValue this_val, const JsValue *args,
+                               int argc, JsValue *result) {
+    (void)this_val; (void)args; (void)argc;
+    discarded_inside = js_discard_jobs(ctx);
+    *result = js_undefined();
+    return true;
+}
+
+static void test_discard_jobs_inside_a_drain(void) {
+    JsVm *vm = js_vm_new(NULL);
+    JsContext *ctx = js_context_new(vm);
+    static const uint16_t name[] = {'d','i','s','c','a','r','d','N','o','w'};
+    js_register_native(ctx, name, 10, native_discard_now, NULL);
+    static const char src[] = "globalThis.n = 0;"
+                              "Promise.resolve().then(() => { n += 1; discardNow(); }).then(() => { n += 100; });"
+                              "Promise.resolve().then(() => { n += 10; });";
+    uint16_t u[sizeof src];
+    for (size_t i = 0; i < sizeof src - 1; i++) u[i] = (uint16_t)(unsigned char)src[i];
+    const char *em; uint32_t ep;
+    JsValue fn = js_compile_module(ctx, u, sizeof src - 1, &em, &ep);
+    CHECK(js_is_function(fn));
+    js_gc_protect(vm, &fn);
+    JsValue p = js_run_module(ctx, fn);
+    js_gc_protect(vm, &p);
+    js_run_jobs(ctx);
+    CHECK(discarded_inside == 0);
+    static const uint16_t nn[] = {'n'};
+    JsValue n = js_object_get(vm, js_context_globals(ctx), js_atom(vm, nn, 1));
+    CHECK(js_is_number(n) && js_get_number(n) == 111); /* the job queued beside it and the one it queued */
+    CHECK(!js_has_pending_jobs(ctx));
+    CHECK(js_discard_jobs(ctx) == 0);
+    js_gc_unprotect(vm, &p);
+    js_gc_unprotect(vm, &fn);
+    js_vm_free(vm);
+}
+
+/* JsVmConfig.rng_seed seeds the string hash too (hash_seed, left 0 without one), and a number key
+ * is found by hashing its digits (js_lookup_key): under any seed a number, its string and a key
+ * nothing has must find what they find without one, and Math.random follows the seed. */
+static void test_seeded_hash(void) {
+    static const char keys[] =
+        "const o = {}; for (let i = 0; i < 300; i++) o[i * 7] = i;"
+        "let s = 0; for (let i = 0; i < 2100; i++) { if (i in o) s += o[i]; if (o[String(i)] !== o[i]) s = NaN; }"
+        "delete o[7]; Object.defineProperty(o, 14, { value: 1, writable: false });"
+        "let r; try { o[14] = 2; r = 'written'; } catch (e) { r = 'refused'; }"
+        "const f = () => 1; f[21] = 3; const m = new Map([[28, 4]]);"
+        "[s, 7 in o, o[7], o[14], r, Object.keys(o).length, Object.keys(o)[3], (5)[3], [1, 2, 3][1], 'abc'[2],"
+        " f[21], f[22], m.get(28), 1.5 in o, o[1e21], JSON.stringify({ 2: 1, 1: 2, b: 3, a: 4 })].join();";
+    static const char want[] = "44850,false,,1,refused,299,28,,2,c,3,,4,false,,{\"1\":2,\"2\":1,\"b\":3,\"a\":4}";
+    static const uint64_t seeds[] = {0, 1, 2, 0x9E3779B97F4A7C15u, 0xFFFFFFFFFFFFFFFFu, 123456789};
+    char *first[sizeof seeds / sizeof seeds[0]];
+    for (size_t i = 0; i < sizeof seeds / sizeof seeds[0]; i++) {
+        RunOpts opts = {0};
+        opts.cfg.rng_seed = seeds[i];
+        char *out;
+        RunStatus st = run_src_opts(keys, &opts, &out);
+        CHECK(st == RUN_OK);
+        checks_run++;
+        if (strcmp(out, want) != 0) {
+            checks_failed++;
+            fprintf(stderr, "FAIL seed %d of test_seeded_hash\n  expected: %s\n  actual:   %s\n", (int)i, want, out);
+        }
+        free(out);
+        opts.cfg.gc_stress = true; /* the atom table grows and is swept under the seed too */
+        st = run_src_opts(keys, &opts, &out);
+        CHECK(st == RUN_OK && strcmp(out, want) == 0);
+        free(out);
+        opts.cfg.gc_stress = false;
+        st = run_src_opts("[Math.random(), Math.random(), Math.random()].join();", &opts, &first[i]);
+        CHECK(st == RUN_OK);
+        char *again;
+        st = run_src_opts("[Math.random(), Math.random(), Math.random()].join();", &opts, &again);
+        CHECK(st == RUN_OK && strcmp(again, first[i]) == 0); /* a seed's sequence is its own */
+        free(again);
+        for (size_t j = 1; j < i; j++)
+            CHECK(strcmp(first[i], first[j]) != 0); /* and no other seed's (0 is the default's) */
+    }
+    for (size_t i = 0; i < sizeof seeds / sizeof seeds[0]; i++)
+        free(first[i]);
+}
+
 /*
  * The one error the engine must never fail to describe is the one saying
  * allocation failed — building its message allocates too. Under a tight heap
@@ -2101,6 +2185,8 @@ int main(void) {
     test_regex_memory_is_capped();
     test_interrupt();
     test_discard_jobs();
+    test_discard_jobs_inside_a_drain();
+    test_seeded_hash();
     test_error_cause();
     test_oom_is_reported();
     test_refused_second_block();

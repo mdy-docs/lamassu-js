@@ -1428,7 +1428,7 @@ static JsValue set_error(JsContext *ctx, const char *msg, JsValue base, JsValue 
  * O's integrity applied. 0 when O does not have it. */
 static uint8_t own_prop_attrs(JsContext *ctx, JsObject *o, JsValue key) {
     uint8_t a = 0;
-    if ((o->obj_flags & JS_OBJ_ATTRS) && js_is_string(key)) {
+    if (o->obj_flags & JS_OBJ_ATTRS) { /* any key: a number names the property its digits do */
         bool absent;
         JsString *k = lookup_key(ctx, key, &absent);
         if (k)
@@ -1444,7 +1444,7 @@ JS_NOINLINE static const char *write_blocked_slow(JsContext *ctx, JsObject *o, J
         return (o->obj_flags & JS_OBJ_NO_ADD) ? SET_NOT_EXTENSIBLE
                : (o->obj_flags & JS_OBJ_PROTO_CELL) ? SET_INHERITED : NULL;
     uint8_t a = 0;
-    if ((o->obj_flags & JS_OBJ_ATTRS) && js_is_string(key)) {
+    if (o->obj_flags & JS_OBJ_ATTRS) { /* any key: a number names the property its digits do */
         bool absent;
         JsString *k = lookup_key(ctx, key, &absent);
         if (k) {
