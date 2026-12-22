@@ -108,6 +108,9 @@ void js_gc_mark_module(JsVm *vm, JsModule *m) {
         if (k && k != JS_MAP_TOMBSTONE)
             js_gc_mark_cell(vm, &k->gc);
     }
+    for (uint32_t i = 0; i < m->dyn_spec_count; i++)
+        if (m->dyn_specs[i])
+            js_gc_mark_cell(vm, &m->dyn_specs[i]->gc);
 }
 
 void js_module_free_cell(JsVm *vm, JsModule *m) {
@@ -117,6 +120,7 @@ void js_module_free_cell(JsVm *vm, JsModule *m) {
     js_realloc_raw(vm, m->deps, (size_t)m->dep_count * sizeof(JsModule *), 0);
     js_realloc_raw(vm, m->bindings, (size_t)m->binding_cap * sizeof(JsExportBinding), 0);
     js_realloc_raw(vm, m->mirrors, (size_t)m->mirror_cap * sizeof(JsExportMirror), 0);
+    js_realloc_raw(vm, m->dyn_specs, (size_t)m->dyn_spec_count * sizeof(JsString *), 0);
     js_realloc_raw(vm, m->async_parents, (size_t)m->async_parent_cap * sizeof(JsModule *), 0);
     js_map_free(vm, &m->bound);
     js_map_free(vm, &m->mirrored);

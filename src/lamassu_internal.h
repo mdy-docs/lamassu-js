@@ -693,6 +693,12 @@ struct JsModule {
     uint32_t dep_spec_count;
     JsModule **deps;          /* resolved dependency modules (parallel to dep_specs) */
     uint32_t dep_count;
+    /* Specifiers of `import("literal")` calls, deduplicated. Compile-time
+     * metadata for tooling only (js_bytecode_compile_module_deps): never
+     * resolved, linked or serialized -- a dynamic import is resolved when it
+     * runs. Empty on a module loaded from bytecode. */
+    JsString **dyn_specs;
+    uint32_t dyn_spec_count;
     uint8_t status;
     bool synthetic;           /* exports adopted from a loader-resolved object */
     bool entry;               /* the root of js_eval_entry: may `return` at top level */

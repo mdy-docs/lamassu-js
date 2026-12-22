@@ -1891,6 +1891,77 @@ static void test_jobs_inside_a_body(void) {
     mods_reset();
 }
 
+/* ---- dependencies reported by the compile pass ---- */
+
+typedef struct {
+    char text[512]; /* "s:<spec>;" for static, "d:<spec>;" for dynamic */
+} DepLog;
+
+static void dep_log(void *ud, const uint16_t *spec, size_t len, bool dynamic) {
+    DepLog *log = ud;
+    size_t at = strlen(log->text);
+    if (at + len + 4 >= sizeof log->text)
+        return;
+    log->text[at++] = dynamic ? 'd' : 's';
+    log->text[at++] = ':';
+    for (size_t i = 0; i < len; i++)
+        log->text[at++] = (char)spec[i];
+    log->text[at++] = ';';
+    log->text[at] = 0;
+}
+
+static bool compile_deps(TestVm *tv, const char *src, DepLog *log) {
+    size_t len;
+    uint16_t *u = to_u16(src, &len);
+    static const uint16_t spec[] = {'m'};
+    uint8_t *buf = NULL;
+    size_t buf_len = 0;
+    const char *em;
+    uint32_t ep;
+    log->text[0] = 0;
+    bool ok = js_bytecode_compile_module_deps(tv->ctx, spec, 1, u, len, &buf, &buf_len,
+                                              dep_log, log, &em, &ep);
+    free(u);
+    if (ok)
+        js_bytecode_free(tv->ctx, buf, buf_len);
+    return ok;
+}
+
+/* The compile pass reports what the module names, from its own parse: a
+ * specifier in a comment or a string is not a dependency, each is reported
+ * once, and a literal import() is reported apart from the static ones. */
+static void test_compile_reports_deps(void) {
+    TestVm tv;
+    tv_open(&tv, NULL);
+    DepLog log;
+    bool ok = compile_deps(&tv,
+                           "import { a } from './a.js';\n"
+                           "import './side.js';\n"
+                           "export * from './star.js';\n"
+                           "export { x } from './named.js';\n"
+                           "import { again } from './a.js';\n"
+                           "// import { no } from './commented.js';\n"
+                           "/* import './block.js'; */\n"
+                           "const text = \"import { no } from './string.js'\";\n"
+                           "const tpl = `import './template.js'`;\n"
+                           "export const lazy = () => import('./lazy.js');\n"
+                           "export const twice = () => import('./lazy.js');\n"
+                           "export const computed = (w) => import(w);\n",
+                           &log);
+    check(ok, "deps: compiles");
+    check(strcmp(log.text, "s:./a.js;s:./side.js;s:./star.js;s:./named.js;d:./lazy.js;") == 0,
+          "deps: static then dynamic, comments and strings ignored, deduplicated");
+    if (strcmp(log.text, "s:./a.js;s:./side.js;s:./star.js;s:./named.js;d:./lazy.js;") != 0)
+        fprintf(stderr, "  got: %s\n", log.text);
+
+    ok = compile_deps(&tv, "export const n = 1;", &log);
+    check(ok && log.text[0] == 0, "deps: a module that imports nothing reports nothing");
+
+    ok = compile_deps(&tv, "import { a } from './a.js'; export default = ;", &log);
+    check(!ok && log.text[0] == 0, "deps: nothing is reported for a module that does not compile");
+    tv_close(&tv, "compile-deps");
+}
+
 int main(void) {
     test_basic_exports();
     test_imports();
@@ -1935,6 +2006,7 @@ int main(void) {
     test_graph_load_over_fetched();
     test_jobs_inside_a_body();
     g_gc_stress = false;
+    test_compile_reports_deps();
     mods_reset();
     if (checks_failed) {
         fprintf(stderr, "%d/%d module checks FAILED\n", checks_failed, checks_run);

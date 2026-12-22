@@ -110,6 +110,33 @@ bool js_bytecode_compile_module(JsContext *ctx, const uint16_t *specifier,
                                 size_t source_len, uint8_t **out, size_t *out_len,
                                 const char **err_msg, uint32_t *err_pos);
 
+/*
+ * Receives one specifier a module names, exactly as written in its source
+ * (not canonicalized). `dynamic` is false for a static dependency -- an
+ * `import ... from`, a bare `import`, an `export ... from` -- which the
+ * linker WILL resolve, and true for an `import("literal")`, which is resolved
+ * only if and when that call runs. Each distinct specifier is reported once
+ * per kind. Must not call back into the VM.
+ */
+typedef void (*JsModuleDepFn)(void *ud, const uint16_t *specifier, size_t spec_len,
+                              bool dynamic);
+
+/*
+ * js_bytecode_compile_module, and in the same pass the module's dependencies:
+ * on success `on_dep` (if non-NULL) is called for every specifier the module
+ * names. They come from the one parse that produced the bytecode -- the same
+ * list the module loader links against at load -- so a tool that bundles a
+ * module with what it imports cannot disagree with the engine about what that
+ * is: a specifier in a comment or a string is not one, and nothing is missed.
+ * An `import(expr)` whose argument is not a string literal cannot be known
+ * ahead of time and is not reported.
+ */
+bool js_bytecode_compile_module_deps(JsContext *ctx, const uint16_t *specifier,
+                                     size_t spec_len, const uint16_t *source,
+                                     size_t source_len, uint8_t **out, size_t *out_len,
+                                     JsModuleDepFn on_dep, void *ud,
+                                     const char **err_msg, uint32_t *err_pos);
+
 /* ---- syntax check ---- */
 
 /*

@@ -209,6 +209,7 @@ static bool compile_array_pattern_items(JsCompiler *cx, const JsAstNode *pat, bo
 static bool compile_object_pattern_items(JsCompiler *cx, const JsAstNode *pat, bool declaring,
                                          const JsAstNode *src, bool outer);
 static JsString *intern_atom(JsCompiler *cx, const uint16_t *u, uint32_t len);
+static bool mod_add_dyn(JsCompiler *cx, JsModule *m, JsString *spec);
 static JsModuleImport *mod_add_import(JsCompiler *cx, JsModule *m, JsString *spec,
                                       JsString *imported, uint8_t kind, uint32_t pos);
 static bool compile_function(JsCompiler *cx, const JsAstNode *fnode);
@@ -3054,6 +3055,13 @@ static bool compile_expr_node(JsCompiler *cx, const JsAstNode *n) {
         expr_pos(cx, n->pos); /* `await`: where an async frame shows it waits */
         return emit_op(cx, JS_OP_AWAIT, 0);
     case JS_AST_IMPORT_CALL:
+        /* A literal specifier is knowable now; note it for tooling that
+         * bundles a module with what it may load (the opcode is unchanged). */
+        if (cx->module && n->a && n->a->kind == JS_AST_STRING) {
+            JsString *spec = intern_atom(cx, n->a->units, n->a->len);
+            if (!spec || !mod_add_dyn(cx, cx->module, spec))
+                return false;
+        }
         if (!compile_expr(cx, n->a))
             return false;
         /* the options after the specifier, per spec order; the op takes the pair as one array
@@ -4080,6 +4088,22 @@ static bool mod_add_dep(JsCompiler *cx, JsModule *m, JsString *spec) {
         return false;
     m->dep_specs = na;
     m->dep_specs[m->dep_spec_count++] = spec;
+    return true;
+}
+
+/* Records the specifier of an `import("literal")` (deduplicated). Returns
+ * false on OOM. See JsModule.dyn_specs: tooling metadata, not a link edge. */
+static bool mod_add_dyn(JsCompiler *cx, JsModule *m, JsString *spec) {
+    for (uint32_t i = 0; i < m->dyn_spec_count; i++)
+        if (m->dyn_specs[i] == spec)
+            return true;
+    JsString **na = js_realloc_raw(cx->vm, m->dyn_specs,
+                                   (size_t)m->dyn_spec_count * sizeof(JsString *),
+                                   (size_t)(m->dyn_spec_count + 1) * sizeof(JsString *));
+    if (!na)
+        return false;
+    m->dyn_specs = na;
+    m->dyn_specs[m->dyn_spec_count++] = spec;
     return true;
 }
 

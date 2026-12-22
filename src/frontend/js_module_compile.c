@@ -82,6 +82,15 @@ bool js_bytecode_compile_module(JsContext *ctx, const uint16_t *specifier,
                                 size_t spec_len, const uint16_t *source,
                                 size_t source_len, uint8_t **out, size_t *out_len,
                                 const char **err_msg, uint32_t *err_pos) {
+    return js_bytecode_compile_module_deps(ctx, specifier, spec_len, source, source_len,
+                                           out, out_len, NULL, NULL, err_msg, err_pos);
+}
+
+bool js_bytecode_compile_module_deps(JsContext *ctx, const uint16_t *specifier,
+                                     size_t spec_len, const uint16_t *source,
+                                     size_t source_len, uint8_t **out, size_t *out_len,
+                                     JsModuleDepFn on_dep, void *ud,
+                                     const char **err_msg, uint32_t *err_pos) {
     JsVm *vm = ctx->vm;
     *err_msg = NULL;
     *err_pos = 0;
@@ -112,6 +121,15 @@ bool js_bytecode_compile_module(JsContext *ctx, const uint16_t *specifier,
         ok = js_bc_serialize_module(ctx, value_module(mv), out, out_len);
         if (!ok)
             *err_msg = "bytecode serialization failed";
+    }
+    if (ok && on_dep) {
+        /* The module is still protected, and the callback may not touch the
+         * VM, so the strings cannot move or die under it. */
+        JsModule *cm = value_module(mv);
+        for (uint32_t i = 0; i < cm->dep_spec_count; i++)
+            on_dep(ud, cm->dep_specs[i]->units, cm->dep_specs[i]->length, false);
+        for (uint32_t i = 0; i < cm->dyn_spec_count; i++)
+            on_dep(ud, cm->dyn_specs[i]->units, cm->dyn_specs[i]->length, true);
     }
     js_gc_unprotect(vm, &mv);
     js_gc_unprotect(vm, &specv);
